@@ -1,0 +1,14 @@
+{
+    "name": "seeknail/health",
+    "type": "marko-module",
+    "autoload": {
+        "psr-4": {
+            "App\\Health\\": "src/"
+        }
+    },
+    "extra": {
+        "marko": {
+            "module": true
+        }
+    }
+}

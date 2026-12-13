@@ -1,0 +1,10 @@
+.git
+.env
+.phpunit.cache
+.runtime/*
+!.runtime/rr
+docs/
+node_modules/
+public/build/
+storage/
+vendor/
