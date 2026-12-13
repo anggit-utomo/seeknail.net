@@ -1,0 +1,14 @@
+{
+    "name": "seeknail/market-data",
+    "type": "marko-module",
+    "autoload": {
+        "psr-4": {
+            "App\\MarketData\\": "src/"
+        }
+    },
+    "extra": {
+        "marko": {
+            "module": true
+        }
+    }
+}
