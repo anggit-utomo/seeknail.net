@@ -77,4 +77,56 @@ SQL,
             }
         });
     }
+
+    public function findSessionRevision(
+        string $exchangeCode,
+        string $sessionDate,
+        string $calendarVersion,
+    ): ?array {
+        $rows = $this->connection->query(
+            <<<'SQL'
+SELECT s.session_id, s.exchange_code, s.session_date,
+       r.calendar_revision_id, r.calendar_version, r.status,
+       r.opens_at, r.closes_at, r.provenance_id
+FROM trading_sessions s
+JOIN calendar_revisions r ON r.session_id = s.session_id
+                          AND r.exchange_code = s.exchange_code
+JOIN calendar_heads h ON h.session_id = s.session_id
+                     AND h.calendar_revision_id = r.calendar_revision_id
+WHERE s.exchange_code = ?
+  AND s.session_date = ?
+  AND r.calendar_version = ?
+ORDER BY r.calendar_revision_id
+SQL,
+            [$exchangeCode, $sessionDate, $calendarVersion],
+        );
+
+        return count($rows) === 1 ? $rows[0] : null;
+    }
+
+    public function findSessionRevisions(
+        string $exchangeCode,
+        string $fromSessionDate,
+        string $throughSessionDate,
+        string $calendarVersion,
+    ): array {
+        return $this->connection->query(
+            <<<'SQL'
+SELECT s.session_id, s.exchange_code, s.session_date,
+       r.calendar_revision_id, r.calendar_version, r.status,
+       r.opens_at, r.closes_at, r.provenance_id
+FROM trading_sessions s
+JOIN calendar_revisions r ON r.session_id = s.session_id
+                          AND r.exchange_code = s.exchange_code
+JOIN calendar_heads h ON h.session_id = s.session_id
+                     AND h.calendar_revision_id = r.calendar_revision_id
+WHERE s.exchange_code = ?
+  AND s.session_date >= ?
+  AND s.session_date <= ?
+  AND r.calendar_version = ?
+ORDER BY s.session_date, r.calendar_revision_id
+SQL,
+            [$exchangeCode, $fromSessionDate, $throughSessionDate, $calendarVersion],
+        );
+    }
 }

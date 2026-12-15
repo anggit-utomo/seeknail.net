@@ -11,4 +11,7 @@ interface ProvenanceRepository
 
     /** @return array<string, mixed>|null */
     public function find(string $provenanceId): ?array;
+
+    /** @param array<string, mixed> $provenance */
+    public function saveIfAbsent(array $provenance): void;
 }

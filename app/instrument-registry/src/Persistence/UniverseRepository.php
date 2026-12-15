@@ -22,4 +22,11 @@ interface UniverseRepository
         string $status,
         ?string $reason,
     ): void;
+
+    /** @return array<string, mixed>|null */
+    public function findSessionEligibility(
+        string $universeId,
+        string $calendarRevisionId,
+        string $instrumentId,
+    ): ?array;
 }

@@ -11,4 +11,7 @@ interface InstrumentRepository
 
     /** @return array<string, mixed>|null */
     public function find(string $instrumentId): ?array;
+
+    /** @return array<string, mixed>|null */
+    public function findEffective(string $instrumentId, string $sessionDate): ?array;
 }

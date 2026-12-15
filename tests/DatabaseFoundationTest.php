@@ -13,6 +13,11 @@ use App\MarketData\Persistence\CandleRevision;
 use App\MarketData\Persistence\ObservationSeriesRepository;
 use App\MarketData\Persistence\QuoteSnapshotRepository;
 use App\MarketData\Persistence\StaleCandleHeadException;
+use App\MarketData\Normalization\CanonicalDecimal;
+use App\ProviderGateway\Adapter\EquticksAdapter;
+use App\ProviderGateway\Json\LosslessJsonCodec;
+use App\ProviderGateway\Transport\MockTransport;
+use App\ProviderGateway\Transport\TransportResponse;
 use Marko\Testing\Database\RefreshDatabase;
 use Marko\Testing\Database\TestDatabase;
 
@@ -508,4 +513,66 @@ it('DB-T48 round-trips exact source NUMERIC strings through the repository and r
     )[0];
     expect($head['revision_id'])->toBe(FOUNDATION_IDS['revision'])
         ->and((int) $head['generation'])->toBe(1);
+});
+
+it('M02.4 preserves adapter numeric lexemes through canonicalization and PostgreSQL NUMERIC hydration', function (): void {
+    $payload = <<<'JSON'
+{"candles":[{"time":1,"open":123456789012345678901234567890.12345678901234567890,"high":123456789012345678901234567890.12345678901234567900,"low":123456789012345678901234567890.12345678901234567890,"close":123456789012345678901234567890.12345678901234567895,"volume":1.23456789e-50}],"meta":{"requested":1,"returned":1}}
+JSON;
+    $adapter = new EquticksAdapter(
+        new MockTransport([new TransportResponse(200, [], $payload)]),
+        new LosslessJsonCodec(),
+    );
+    $response = $adapter->candles('IDX:TEST01');
+    $source = $response->candles[0];
+    $numbers = [
+        'open' => $source->open,
+        'high' => $source->high,
+        'low' => $source->low,
+        'close' => $source->close,
+        'volume' => $source->volume,
+    ];
+    $expected = [
+        'open' => '123456789012345678901234567890.1234567890123456789',
+        'high' => '123456789012345678901234567890.123456789012345679',
+        'low' => '123456789012345678901234567890.1234567890123456789',
+        'close' => '123456789012345678901234567890.12345678901234567895',
+        'volume' => '0.' . str_repeat('0', 49) . '123456789',
+    ];
+    $normalized = [];
+    foreach ($numbers as $field => $number) {
+        $normalized[$field] = CanonicalDecimal::fromJsonNumber($number);
+    }
+
+    expect($normalized['open']->sourceLexeme)->toBe(
+        '123456789012345678901234567890.12345678901234567890',
+    );
+
+    $repository = $this->database->application()->container->get(CandleRepository::class);
+    $repository->saveRevisionAndAdvanceHead(
+        new CandleRevision(
+            FOUNDATION_IDS['revision'],
+            FOUNDATION_IDS['candle'],
+            FOUNDATION_IDS['series'],
+            $normalized['open']->value,
+            $normalized['high']->value,
+            $normalized['low']->value,
+            $normalized['close']->value,
+            $normalized['volume']->value,
+            'IDR',
+            'share',
+            '2026-01-05T09:00:00Z',
+            'completed',
+            'valid',
+            FOUNDATION_IDS['provenance'],
+            null,
+        ),
+        0,
+    );
+
+    $stored = $repository->findRevision(FOUNDATION_IDS['revision']);
+    foreach ($expected as $field => $value) {
+        expect($normalized[$field]->value)->toBe($value)
+            ->and($stored[$field])->toBe($value);
+    }
 });

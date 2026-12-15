@@ -20,4 +20,13 @@ interface InstrumentMappingRepository
      * } $mapping
      */
     public function save(array $mapping): void;
+
+    /**
+     * @return list<array<string, mixed>> Verified mappings effective on the exchange-local date
+     */
+    public function findEffective(
+        string $providerCode,
+        string $providerSymbol,
+        string $sessionDate,
+    ): array;
 }

@@ -20,4 +20,19 @@ interface CalendarRepository
         string $revisionId,
         int $expectedGeneration,
     ): void;
+
+    /** @return array<string, mixed>|null */
+    public function findSessionRevision(
+        string $exchangeCode,
+        string $sessionDate,
+        string $calendarVersion,
+    ): ?array;
+
+    /** @return list<array<string, mixed>> */
+    public function findSessionRevisions(
+        string $exchangeCode,
+        string $fromSessionDate,
+        string $throughSessionDate,
+        string $calendarVersion,
+    ): array;
 }

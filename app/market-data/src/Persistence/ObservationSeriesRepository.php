@@ -11,4 +11,18 @@ interface ObservationSeriesRepository
 
     /** @return array<string, mixed>|null */
     public function find(string $seriesId): ?array;
+
+    /** @return list<array<string, mixed>> */
+    public function findCompatible(
+        string $instrumentId,
+        string $providerCode,
+        string $currency,
+        string $volumeUnit,
+        string $priceAdjustmentBasis,
+        string $volumeAdjustmentBasis,
+        ?string $adjustmentMethod,
+        ?string $adjustmentVersion,
+        string $sessionBasis,
+        string $normalizationVersion,
+    ): array;
 }

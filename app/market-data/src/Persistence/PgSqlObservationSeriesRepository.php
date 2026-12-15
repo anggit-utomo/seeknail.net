@@ -48,4 +48,47 @@ SQL,
 
         return $rows[0] ?? null;
     }
+
+    public function findCompatible(
+        string $instrumentId,
+        string $providerCode,
+        string $currency,
+        string $volumeUnit,
+        string $priceAdjustmentBasis,
+        string $volumeAdjustmentBasis,
+        ?string $adjustmentMethod,
+        ?string $adjustmentVersion,
+        string $sessionBasis,
+        string $normalizationVersion,
+    ): array {
+        return $this->connection->query(
+            <<<'SQL'
+SELECT *
+FROM observation_series
+WHERE instrument_id = ?
+  AND provider_code = ?
+  AND currency = ?
+  AND volume_unit = ?
+  AND price_adjustment_basis = ?
+  AND volume_adjustment_basis = ?
+  AND adjustment_method IS NOT DISTINCT FROM ?
+  AND adjustment_version IS NOT DISTINCT FROM ?
+  AND session_basis = ?
+  AND normalization_version = ?
+ORDER BY series_id
+SQL,
+            [
+                $instrumentId,
+                $providerCode,
+                $currency,
+                $volumeUnit,
+                $priceAdjustmentBasis,
+                $volumeAdjustmentBasis,
+                $adjustmentMethod,
+                $adjustmentVersion,
+                $sessionBasis,
+                $normalizationVersion,
+            ],
+        );
+    }
 }

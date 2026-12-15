@@ -50,4 +50,20 @@ SQL,
 
         return $rows[0] ?? null;
     }
+
+    public function findEffective(string $instrumentId, string $sessionDate): ?array
+    {
+        $rows = $this->connection->query(
+            <<<'SQL'
+SELECT *
+FROM instruments
+WHERE instrument_id = ?
+  AND (valid_from IS NULL OR valid_from <= ?)
+  AND (valid_to IS NULL OR valid_to > ?)
+SQL,
+            [$instrumentId, $sessionDate, $sessionDate],
+        );
+
+        return $rows[0] ?? null;
+    }
 }

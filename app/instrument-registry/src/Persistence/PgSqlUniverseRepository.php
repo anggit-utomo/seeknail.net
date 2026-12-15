@@ -57,4 +57,26 @@ SQL,
             [$universeId, $calendarRevisionId, $instrumentId, $status, $reason],
         );
     }
+
+    public function findSessionEligibility(
+        string $universeId,
+        string $calendarRevisionId,
+        string $instrumentId,
+    ): ?array {
+        $rows = $this->connection->query(
+            <<<'SQL'
+SELECT e.status, e.reason
+FROM session_eligibility e
+JOIN universe_members m
+  ON m.universe_id = e.universe_id
+ AND m.instrument_id = e.instrument_id
+WHERE e.universe_id = ?
+  AND e.calendar_revision_id = ?
+  AND e.instrument_id = ?
+SQL,
+            [$universeId, $calendarRevisionId, $instrumentId],
+        );
+
+        return $rows[0] ?? null;
+    }
 }
