@@ -12,7 +12,14 @@ final readonly class CandleIngestionResult
     /**
      * @param list<string> $reasonCodes
      * @param list<string> $missingSessionDates
-     * @param list<array{session_date: string, disposition: string, revision_id: ?string, reason_codes: list<string>}> $observations
+     * @param list<string> $freshnessLimitations
+     * @param list<array{
+     *     session_date: string,
+     *     disposition: string,
+     *     revision_id: ?string,
+     *     reason_codes: list<string>,
+     *     affected_scope?: array<string, string>
+     * }> $observations
      */
     public function __construct(
         public IngestionDisposition $disposition,
@@ -28,6 +35,8 @@ final readonly class CandleIngestionResult
         public array $missingSessionDates,
         public array $reasonCodes,
         public array $observations,
+        public ?string $lastValidSessionDate = null,
+        public array $freshnessLimitations = [],
     ) {
     }
 }

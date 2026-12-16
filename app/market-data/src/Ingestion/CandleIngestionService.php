@@ -98,6 +98,7 @@ final readonly class CandleIngestionService
         $validCount = 0;
         $acceptedCount = 0;
         $persistedCount = 0;
+        $lastValidSessionDate = null;
         $firstByDate = [];
         $conflictingDates = [];
         $uniqueEntries = [];
@@ -143,9 +144,15 @@ final readonly class CandleIngestionService
             $qualityOutcomes[] = QualityOutcome::PENDING;
             $observations[] = [
                 'session_date' => $sessionDate,
-                'disposition' => IngestionDisposition::RECONCILE->value,
+                'disposition' => IngestionDisposition::QUARANTINE->value,
                 'revision_id' => null,
                 'reason_codes' => ['REVISION_CONFLICT'],
+                'affected_scope' => $this->affectedScope(
+                    $sessionDate,
+                    $resolved[$sessionDate] ?? null,
+                    $evidence,
+                    'DQ-10',
+                ),
             ];
         }
 
@@ -226,13 +233,23 @@ final readonly class CandleIngestionService
             $qualityOutcomes[] = $assessment->outcome;
             if ($assessment->outcome !== QualityOutcome::VALID) {
                 array_push($globalReasons, ...$assessment->reasonCodes);
+                $quarantine = $assessment->outcome === QualityOutcome::INVALID
+                    || in_array('UNIT_UNKNOWN', $assessment->reasonCodes, true);
                 $observations[] = [
                     'session_date' => $sessionDate,
-                    'disposition' => $assessment->outcome === QualityOutcome::INVALID
+                    'disposition' => $quarantine
                         ? IngestionDisposition::QUARANTINE->value
                         : IngestionDisposition::DEFER->value,
                     'revision_id' => null,
                     'reason_codes' => $assessment->reasonCodes,
+                    ...($quarantine ? [
+                        'affected_scope' => $this->affectedScope(
+                            $sessionDate,
+                            $session,
+                            $evidence,
+                            $this->diagnosticCheckId($assessment->reasonCodes),
+                        ),
+                    ] : []),
                 ];
                 continue;
             }
@@ -290,10 +307,13 @@ final readonly class CandleIngestionService
                 $evidence,
             );
 
-            if ($persist['disposition'] === IngestionDisposition::RECONCILE) {
+            if ($persist['disposition'] === IngestionDisposition::QUARANTINE) {
                 $globalReasons[] = 'REVISION_CONFLICT';
             } else {
                 $acceptedCount++;
+                if ($lastValidSessionDate === null || strcmp($sessionDate, $lastValidSessionDate) > 0) {
+                    $lastValidSessionDate = $sessionDate;
+                }
                 if ($persist['persisted']) {
                     $persistedCount++;
                 }
@@ -304,6 +324,14 @@ final readonly class CandleIngestionService
                 'disposition' => $persist['disposition']->value,
                 'revision_id' => $persist['revision_id'],
                 'reason_codes' => $persist['reason_codes'],
+                ...($persist['disposition'] === IngestionDisposition::QUARANTINE ? [
+                    'affected_scope' => $this->affectedScope(
+                        $sessionDate,
+                        $session,
+                        $evidence,
+                        'DQ-10',
+                    ),
+                ] : []),
             ];
         }
 
@@ -329,6 +357,15 @@ final readonly class CandleIngestionService
         }
 
         $freshness = $this->assessFreshness($evidence);
+        $freshnessLimitations = [];
+        if ($missingDates !== []) {
+            $freshnessLimitations[] = 'EXPECTED_BAR_MISSING';
+        }
+        if ($freshness === FreshnessOutcome::STALE) {
+            $freshnessLimitations[] = FreshnessOutcome::STALE->value;
+        } elseif ($freshness === FreshnessOutcome::UNKNOWN) {
+            $freshnessLimitations[] = FreshnessOutcome::UNKNOWN->value;
+        }
         if ($validCount < 21) {
             $globalReasons[] = 'HISTORY_INSUFFICIENT';
         }
@@ -364,6 +401,8 @@ final readonly class CandleIngestionService
             $missingDates,
             $globalReasons,
             $observations,
+            $lastValidSessionDate,
+            $freshnessLimitations,
         );
     }
 
@@ -396,6 +435,8 @@ final readonly class CandleIngestionService
             [],
             [$reasonCode],
             [],
+            null,
+            [$reasonCode],
         );
     }
 
@@ -507,6 +548,48 @@ final readonly class CandleIngestionService
     }
 
     /**
+     * @param array{instrument: array<string, mixed>, session: array<string, mixed>}|null $session
+     * @return array<string, string>
+     */
+    private function affectedScope(
+        string $sessionDate,
+        ?array $session,
+        SyntheticCandleEvidence $evidence,
+        string $checkId,
+    ): array {
+        return [
+            'check_id' => $checkId,
+            'provider_code' => self::SYNTHETIC_PROVIDER,
+            'source_operation' => self::SOURCE_OPERATION,
+            'provider_symbol' => $evidence->providerSymbol,
+            'exchange_code' => $evidence->exchangeCode,
+            'instrument_id' => $session['instrument']['instrument_id'] ?? 'unresolved',
+            'session_id' => $session['session']['session_id'] ?? 'unresolved',
+            'session_date' => $sessionDate,
+            'timeframe' => $evidence->timeframe,
+            'mapping_version' => $evidence->mappingVersion,
+            'normalization_version' => $evidence->normalizationVersion,
+            'rights_policy_id' => $evidence->rightsPolicyId,
+            'discovered_at' => self::canonicalInstant($evidence->assessedAt),
+        ];
+    }
+
+    /**
+     * @param list<string> $reasonCodes
+     */
+    private function diagnosticCheckId(array $reasonCodes): string
+    {
+        if (in_array('UNIT_UNKNOWN', $reasonCodes, true)) {
+            return 'DQ-08';
+        }
+        if (in_array('INVALID_OHLC', $reasonCodes, true)) {
+            return 'DQ-07';
+        }
+
+        return 'DQ-02';
+    }
+
+    /**
      * @param array<string, mixed> $session
      * @param array<string, mixed> $series
      * @param array{open: string, high: string, low: string, close: string, volume: string} $values
@@ -577,7 +660,7 @@ final readonly class CandleIngestionService
 
             if ($head !== null && !$evidence->allowSyntheticRevision) {
                 return [
-                    'disposition' => IngestionDisposition::RECONCILE,
+                    'disposition' => IngestionDisposition::QUARANTINE,
                     'revision_id' => $head['revision_id'],
                     'persisted' => false,
                     'reason_codes' => ['REVISION_CONFLICT'],
@@ -773,8 +856,10 @@ final readonly class CandleIngestionService
         ScopeCompleteness $completeness,
         QualityOutcome $quality,
     ): IngestionDisposition {
-        if (in_array('REVISION_CONFLICT', $reasons, true)) {
-            return IngestionDisposition::RECONCILE;
+        if (in_array('REVISION_CONFLICT', $reasons, true)
+            || in_array('UNIT_UNKNOWN', $reasons, true)
+        ) {
+            return IngestionDisposition::QUARANTINE;
         }
         if ($quality === QualityOutcome::INVALID) {
             return IngestionDisposition::QUARANTINE;

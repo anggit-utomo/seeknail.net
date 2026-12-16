@@ -218,10 +218,12 @@ it('keeps missing expected sessions in the denominator and blocks readiness', fu
         ->and($result->missingSessionDates)->toBe([$this->dates[20]])
         ->and($result->reasonCodes)->toContain('EXPECTED_BAR_MISSING')
         ->and($result->reasonCodes)->toContain('HISTORY_INSUFFICIENT')
-        ->and($result->readiness)->toBe(ReadinessOutcome::UNAVAILABLE);
+        ->and($result->readiness)->toBe(ReadinessOutcome::UNAVAILABLE)
+        ->and($result->lastValidSessionDate)->toBe($this->dates[19])
+        ->and($result->freshnessLimitations)->toContain('EXPECTED_BAR_MISSING');
 });
 
-it('reconciles conflicting duplicate observations before persisting either version for that session', function (): void {
+it('quarantines conflicting duplicate observations before persisting either version for that session', function (): void {
     $service = $this->database->application()->container->get(CandleIngestionService::class);
     $result = $service->ingest(
         syntheticResponse(21, ['duplicate' => 'conflicting']),
@@ -230,8 +232,10 @@ it('reconciles conflicting duplicate observations before persisting either versi
 
     expect($result->reasonCodes)->toContain('REVISION_CONFLICT')
         ->and($result->qualityOutcome)->toBe(QualityOutcome::PENDING)
+        ->and($result->disposition)->toBe(IngestionDisposition::QUARANTINE)
         ->and($result->readiness)->toBe(ReadinessOutcome::UNAVAILABLE)
         ->and($result->persistedCount)->toBe(20)
+        ->and($result->observations[0]['disposition'])->toBe(IngestionDisposition::QUARANTINE->value)
         ->and((int) $this->connection->query('SELECT count(*) AS count FROM candle_heads')[0]['count'])->toBe(20);
 });
 
@@ -291,7 +295,7 @@ it('quarantines invalid OHLC without persisting a canonical revision', function 
         ->and((int) $this->connection->query('SELECT count(*) AS count FROM candle_revisions')[0]['count'])->toBe(0);
 });
 
-it('defers unknown units and stale data instead of asserting readiness', function (): void {
+it('quarantines unknown units and labels stale data without asserting readiness', function (): void {
     $service = $this->database->application()->container->get(CandleIngestionService::class);
     $unknownUnits = $service->ingest(
         syntheticResponse(21),
@@ -300,6 +304,15 @@ it('defers unknown units and stale data instead of asserting readiness', functio
 
     expect($unknownUnits->qualityOutcome)->toBe(QualityOutcome::PENDING)
         ->and($unknownUnits->reasonCodes)->toContain('UNIT_UNKNOWN')
+        ->and($unknownUnits->disposition)->toBe(IngestionDisposition::QUARANTINE)
+        ->and($unknownUnits->readiness)->toBe(ReadinessOutcome::PENDING)
+        ->and($unknownUnits->observations[0]['disposition'])->toBe(IngestionDisposition::QUARANTINE->value)
+        ->and($unknownUnits->observations[0]['affected_scope']['instrument_id'])->toBe(INGESTION_IDS['instrument'])
+        ->and($unknownUnits->observations[0]['affected_scope']['session_date'])->toBe($this->dates[0])
+        ->and($unknownUnits->observations[0]['affected_scope']['provider_symbol'])->toBe('IDX:TEST01')
+        ->and($unknownUnits->observations[0]['affected_scope']['check_id'])->toBe('DQ-08')
+        ->and($unknownUnits->observations[0]['affected_scope']['rights_policy_id'])->toBe(INGESTION_IDS['rights'])
+        ->and($unknownUnits->observations[0]['affected_scope'])->not->toHaveKey('payload')
         ->and($unknownUnits->persistedCount)->toBe(0);
 
     $stale = $service->ingest(
@@ -321,6 +334,256 @@ it('defers unknown units and stale data instead of asserting readiness', functio
     expect($incompatibleBasis->qualityOutcome)->toBe(QualityOutcome::PENDING)
         ->and($incompatibleBasis->reasonCodes)->toContain('BASIS_INCOMPATIBLE')
         ->and($incompatibleBasis->persistedCount)->toBe(0);
+});
+
+it('keeps unresolved-unit observations quarantined and requires verified series evidence before later acceptance', function (): void {
+    $service = $this->database->application()->container->get(CandleIngestionService::class);
+    $quarantined = $service->ingest(
+        syntheticResponse(21),
+        evidenceFor($this->dates, ['volumeUnit' => 'unknown']),
+    );
+    expect($quarantined->disposition)->toBe(IngestionDisposition::QUARANTINE)
+        ->and($quarantined->reasonCodes)->toContain('UNIT_UNKNOWN')
+        ->and((int) $this->connection->query('SELECT count(*) AS count FROM candle_revisions')[0]['count'])->toBe(0);
+
+    $resolved = $service->ingest(syntheticResponse(21), evidenceFor($this->dates));
+    expect($resolved->disposition)->toBe(IngestionDisposition::ACCEPT)
+        ->and($resolved->qualityOutcome)->toBe(QualityOutcome::VALID)
+        ->and($resolved->persistedCount)->toBe(21)
+        ->and((int) $this->connection->query('SELECT count(*) AS count FROM candle_heads')[0]['count'])->toBe(21);
+});
+
+it('does not advance an existing valid head when a later observation has unresolved units', function (): void {
+    $service = $this->database->application()->container->get(CandleIngestionService::class);
+    $service->ingest(syntheticResponse(21), evidenceFor($this->dates));
+    $before = $this->connection->query(
+        'SELECT candle_id, revision_id, generation FROM candle_heads ORDER BY candle_id',
+    );
+
+    $result = $service->ingest(
+        syntheticResponse(21, ['close' => '11.00000000000000000002']),
+        evidenceFor($this->dates, ['volumeUnit' => 'unknown']),
+    );
+    $after = $this->connection->query(
+        'SELECT candle_id, revision_id, generation FROM candle_heads ORDER BY candle_id',
+    );
+
+    expect($result->disposition)->toBe(IngestionDisposition::QUARANTINE)
+        ->and($result->persistedCount)->toBe(0)
+        ->and($after)->toBe($before);
+});
+
+it('withholds unavailable provider data when no authorized last-valid fallback is established', function (): void {
+    $transport = new MockTransport([
+        new TransportResponse(503, [], 'synthetic upstream unavailable'),
+    ]);
+    $adapter = new EquticksAdapter($transport, new LosslessJsonCodec());
+    try {
+        $adapter->candles('IDX:TEST01', 'D', 21);
+        test()->fail('Synthetic provider outage should fail closed.');
+    } catch (ProviderException $failure) {
+        expect($failure->kind)->toBe(ProviderErrorKind::SERVER_ERROR);
+    }
+
+    $result = $this->database->application()->container
+        ->get(CandleIngestionService::class)
+        ->assessProviderFailure($failure);
+
+    expect($result->disposition)->toBe(IngestionDisposition::DEFER)
+        ->and($result->reasonCodes)->toContain('PROVIDER_UNAVAILABLE')
+        ->and($result->readiness)->toBe(ReadinessOutcome::UNAVAILABLE)
+        ->and($result->scopeCompleteness)->toBe(ScopeCompleteness::UNAVAILABLE)
+        ->and($result->freshness)->toBe(FreshnessOutcome::UNKNOWN)
+        ->and($result->lastValidSessionDate)->toBeNull()
+        ->and($result->freshnessLimitations)->toContain('PROVIDER_UNAVAILABLE')
+        ->and($transport->requests())->toHaveCount(1);
+});
+
+it('blocks ingestion when the synthetic-only rights policy has been revoked', function (): void {
+    $this->connection->execute(
+        "UPDATE rights_policies SET status = 'revoked' WHERE rights_policy_id = ?",
+        [INGESTION_IDS['rights']],
+    );
+
+    expect(fn () => $this->database->application()->container
+        ->get(CandleIngestionService::class)
+        ->ingest(syntheticResponse(21), evidenceFor($this->dates)))
+        ->toThrow(InvalidArgumentException::class);
+
+    expect((int) $this->connection->query('SELECT count(*) AS count FROM candle_revisions')[0]['count'])->toBe(0)
+        ->and((int) $this->connection->query('SELECT count(*) AS count FROM candle_heads')[0]['count'])->toBe(0);
+});
+
+it('resolves a reused provider ticker to distinct canonical instruments across effective periods', function (): void {
+    $secondInstrument = 'a3000000-0000-4000-8000-000000000002';
+    $secondMapping = 'a4000000-0000-4000-8000-000000000002';
+    $secondSeries = 'a7000000-0000-4000-8000-000000000002';
+    $this->connection->execute(
+        "UPDATE instruments SET ticker = 'REUSE', qualified_symbol = 'IDX:REUSE-A', valid_to = ? WHERE instrument_id = ?",
+        [$this->dates[10], INGESTION_IDS['instrument']],
+    );
+    $this->connection->execute(
+        <<<'SQL'
+INSERT INTO instruments (
+    instrument_id, market, exchange_code, ticker, qualified_symbol, display_name,
+    instrument_type, currency, exchange_timezone, listing_status, coverage_status,
+    valid_from, valid_to, provenance_id
+) VALUES (?, 'idx', 'IDX', 'REUSE', 'IDX:REUSE-B', 'Fictional Reused Ticker B',
+          'equity', 'IDR', 'Asia/Jakarta', 'active', 'supported', ?, NULL, ?)
+SQL,
+        [$secondInstrument, $this->dates[10], INGESTION_IDS['provenance_instrument']],
+    );
+    $this->connection->execute(
+        <<<'SQL'
+INSERT INTO instrument_mappings (
+    mapping_id, instrument_id, provider_code, provider_symbol, valid_from,
+    valid_to, mapping_version, verification_status, evidence_ref
+) VALUES (?, ?, 'SYNTHETIC_FIXTURE', 'IDX:REUSE01', '2030-01-01', ?,
+          'synthetic-map-v1', 'verified', ?),
+         (?, ?, 'SYNTHETIC_FIXTURE', 'IDX:REUSE01', ?, NULL,
+          'synthetic-map-v1', 'verified', ?)
+SQL,
+        [
+            $secondMapping,
+            INGESTION_IDS['instrument'],
+            $this->dates[10],
+            INGESTION_IDS['provenance_mapping'],
+            'a4000000-0000-4000-8000-000000000003',
+            $secondInstrument,
+            $this->dates[10],
+            INGESTION_IDS['provenance_mapping'],
+        ],
+    );
+    $this->connection->execute(
+        'INSERT INTO universe_members (universe_id, instrument_id, eligibility_basis_ref) VALUES (?, ?, ?)',
+        [INGESTION_IDS['universe'], $secondInstrument, 'fictional effective-date eligibility'],
+    );
+    $this->connection->execute(
+        <<<'SQL'
+INSERT INTO observation_series (
+    series_id, instrument_id, provider_code, currency, volume_unit,
+    price_adjustment_basis, volume_adjustment_basis, session_basis,
+    normalization_version, provenance_id
+) VALUES (?, ?, 'SYNTHETIC_FIXTURE', 'IDR', 'share', 'raw', 'raw',
+          'synthetic-local-session-v1', 'm02.4-exact-decimal-v1', ?)
+SQL,
+        [$secondSeries, $secondInstrument, INGESTION_IDS['provenance_series']],
+    );
+    $this->connection->execute(
+        'INSERT INTO session_eligibility (universe_id, calendar_revision_id, instrument_id, status, reason) SELECT ?, calendar_revision_id, ?, \'eligible\', \'fictional ticker reuse fixture\' FROM calendar_heads',
+        [INGESTION_IDS['universe'], $secondInstrument],
+    );
+
+    $result = $this->database->application()->container->get(CandleIngestionService::class)->ingest(
+        syntheticResponse(21, ['providerSymbol' => 'IDX:REUSE01']),
+        evidenceFor($this->dates, ['providerSymbol' => 'IDX:REUSE01']),
+    );
+    $counts = $this->connection->query(
+        'SELECT instrument_id, count(*) AS candle_count FROM candles GROUP BY instrument_id ORDER BY instrument_id',
+    );
+
+    expect($result->disposition)->toBe(IngestionDisposition::ACCEPT)
+        ->and($result->persistedCount)->toBe(21)
+        ->and($counts)->toHaveCount(2)
+        ->and(array_map(static fn (array $row): int => (int) $row['candle_count'], $counts))->toBe([10, 11])
+        ->and(array_column($counts, 'instrument_id'))->toContain(INGESTION_IDS['instrument'], $secondInstrument);
+});
+
+it('excludes a verified synthetic holiday while retaining a genuinely missing eligible session', function (): void {
+    $holiday = $this->dates[18];
+    foreach ($this->dates as $index => $date) {
+        $sessionId = $this->connection->query(
+            'SELECT session_id FROM trading_sessions WHERE exchange_code = ? AND session_date = ?',
+            ['IDX', $date],
+        )[0]['session_id'];
+        $revisionId = sprintf('a5%06d-2000-4000-8000-%012d', $index + 1, $index + 1);
+        $status = $date === $holiday ? 'holiday' : 'scheduled';
+        $this->connection->execute(
+            <<<'SQL'
+INSERT INTO calendar_revisions (
+    calendar_revision_id, session_id, exchange_code, calendar_version,
+    status, opens_at, closes_at, provenance_id
+) VALUES (?, ?, 'IDX', 'synthetic-calendar-v2', ?, ?::timestamptz, ?::timestamptz, ?)
+SQL,
+            [
+                $revisionId,
+                $sessionId,
+                $status,
+                $date . 'T01:00:00Z',
+                $date . 'T08:00:00Z',
+                INGESTION_IDS['provenance_calendar'],
+            ],
+        );
+        $this->connection->execute(
+            'UPDATE calendar_heads SET calendar_revision_id = ?, generation = generation + 1 WHERE session_id = ?',
+            [$revisionId, $sessionId],
+        );
+        if ($status === 'scheduled') {
+            $this->connection->execute(
+                'INSERT INTO session_eligibility (universe_id, calendar_revision_id, instrument_id, status, reason) VALUES (?, ?, ?, \'eligible\', ?)',
+                [
+                    INGESTION_IDS['universe'],
+                    $revisionId,
+                    INGESTION_IDS['instrument'],
+                    'fictional versioned calendar fixture',
+                ],
+            );
+        }
+    }
+    $sessionDates = [];
+    for ($index = 1; $index <= 17; $index++) {
+        $sessionDates[(string) (1000 + $index)] = $this->dates[$index - 1];
+    }
+    $sessionDates['1018'] = $this->dates[19];
+    $sessionDates['1019'] = $this->dates[20];
+    $result = $this->database->application()->container->get(CandleIngestionService::class)->ingest(
+        syntheticResponse(19),
+        evidenceFor($this->dates, [
+            'calendarVersion' => 'synthetic-calendar-v2',
+            'sessionDateByProviderTime' => $sessionDates,
+        ]),
+    );
+
+    expect($result->expectedCount)->toBe(20)
+        ->and($result->missingSessionDates)->toBe([$this->dates[17]])
+        ->and($result->missingSessionDates)->not->toContain($holiday)
+        ->and($result->scopeCompleteness)->toBe(ScopeCompleteness::PARTIAL)
+        ->and($result->validCount)->toBe(19)
+        ->and($result->persistedCount)->toBe(19)
+        ->and($result->reasonCodes)->toContain('EXPECTED_BAR_MISSING');
+});
+
+it('returns no numeric coverage for an unknown or zero expected scope', function (): void {
+    $result = $this->database->application()->container->get(CandleIngestionService::class)->ingest(
+        syntheticResponse(0),
+        evidenceFor([]),
+    );
+
+    expect($result->expectedCount)->toBe(0)
+        ->and($result->scopeCompleteness)->toBe(ScopeCompleteness::UNAVAILABLE)
+        ->and($result->readiness)->toBe(ReadinessOutcome::UNAVAILABLE)
+        ->and(get_object_vars($result))->not->toHaveKey('coverageRatio');
+});
+
+it('quarantines a two-bar response with unknown units and finality without claiming readiness', function (): void {
+    $result = $this->database->application()->container->get(CandleIngestionService::class)->ingest(
+        syntheticResponse(2),
+        evidenceFor($this->dates, [
+            'volumeUnit' => 'unknown',
+            'completion' => ['1001' => 'unknown', '1002' => 'unknown'],
+        ]),
+    );
+
+    expect($result->providerCompleteness)->toBe(ResponseCompleteness::UNKNOWN)
+        ->and($result->expectedCount)->toBe(21)
+        ->and($result->receivedCount)->toBe(2)
+        ->and($result->qualityOutcome)->toBe(QualityOutcome::PENDING)
+        ->and($result->disposition)->toBe(IngestionDisposition::QUARANTINE)
+        ->and($result->readiness)->toBe(ReadinessOutcome::UNAVAILABLE)
+        ->and($result->reasonCodes)->toContain('UNIT_UNKNOWN')
+        ->and($result->reasonCodes)->toContain('FINALITY_UNKNOWN')
+        ->and($result->reasonCodes)->toContain('HISTORY_INSUFFICIENT')
+        ->and($result->persistedCount)->toBe(0);
 });
 
 it('blocks unresolved provider identity and never creates an instrument from a ticker', function (): void {
@@ -360,14 +623,22 @@ it('maps malformed adapter responses to a sanitized quarantine without persisten
 it('requires explicit authorization before a conflicting synthetic revision can advance the head', function (): void {
     $service = $this->database->application()->container->get(CandleIngestionService::class);
     $service->ingest(syntheticResponse(21), evidenceFor($this->dates));
+    $headBeforeConflict = $this->connection->query(
+        'SELECT candle_id, revision_id, generation FROM candle_heads ORDER BY candle_id',
+    );
     $conflict = $service->ingest(
         syntheticResponse(21, ['close' => '11.00000000000000000002']),
         evidenceFor($this->dates),
     );
+    $headAfterConflict = $this->connection->query(
+        'SELECT candle_id, revision_id, generation FROM candle_heads ORDER BY candle_id',
+    );
 
-    expect($conflict->disposition)->toBe(IngestionDisposition::RECONCILE)
+    expect($conflict->disposition)->toBe(IngestionDisposition::QUARANTINE)
         ->and($conflict->reasonCodes)->toContain('REVISION_CONFLICT')
-        ->and($conflict->persistedCount)->toBe(0);
+        ->and($conflict->observations[0]['disposition'])->toBe(IngestionDisposition::QUARANTINE->value)
+        ->and($conflict->persistedCount)->toBe(0)
+        ->and($headAfterConflict)->toBe($headBeforeConflict);
     $headCount = $this->connection->query('SELECT count(*) AS count FROM candle_revisions')[0]['count'];
 
     $authorized = $service->ingest(
@@ -416,7 +687,11 @@ function syntheticResponse(int $count, array $overrides = []): \App\ProviderGate
         new LosslessJsonCodec(),
     );
 
-    return $adapter->candles('IDX:TEST01', 'D', $count);
+    return $adapter->candles(
+        $overrides['providerSymbol'] ?? 'IDX:TEST01',
+        'D',
+        $count > 0 ? $count : null,
+    );
 }
 
 /**
@@ -430,8 +705,8 @@ function evidenceFor(array $dates, array $overrides = []): SyntheticCandleEviden
     $zeroVerified = [];
     foreach ($dates as $index => $date) {
         $time = (string) (1001 + $index);
-        $sessionDates[$time] = $date;
-        $observedAt[$time] = $date . 'T08:00:00Z';
+        $sessionDates[$time] = $overrides['sessionDateByProviderTime'][$time] ?? $date;
+        $observedAt[$time] = $sessionDates[$time] . 'T08:00:00Z';
         $completion[$time] = $overrides['completion'][$time] ?? 'completed';
         $zeroVerified[$time] = $overrides['zeroVolumeVerified'][$time] ?? true;
     }
@@ -451,7 +726,7 @@ function evidenceFor(array $dates, array $overrides = []): SyntheticCandleEviden
         'm02.4-exact-decimal-v1',
         INGESTION_IDS['rights'],
         INGESTION_IDS['universe'],
-        'synthetic-calendar-v1',
+        $overrides['calendarVersion'] ?? 'synthetic-calendar-v1',
         $dates,
         $sessionDates,
         $observedAt,

@@ -53,6 +53,21 @@ describe('candle quality validation', function (): void {
             ->and($negativeVolume->reasonCodes)->toContain('INVALID_VOLUME');
     });
 
+    it('rejects a negative price directly', function (): void {
+        $assessment = (new CandleQualityValidator())->assess(
+            candle('-1', '12', '-2', '11', '1'),
+            'IDR',
+            'share',
+            'raw',
+            'raw',
+            true,
+            'completed',
+        );
+
+        expect($assessment->outcome)->toBe(QualityOutcome::INVALID)
+            ->and($assessment->reasonCodes)->toContain('INVALID_OHLC');
+    });
+
     it('keeps unknown units, bases, zero semantics, and finality pending', function (): void {
         $assessment = (new CandleQualityValidator())->assess(
             candle('10', '12', '8', '11', '0'),
