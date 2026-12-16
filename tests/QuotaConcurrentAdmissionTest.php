@@ -29,8 +29,20 @@ afterEach(function (): void {
         'DELETE FROM quota_observations WHERE account_id = ?',
         [$this->quotaFixtureAccount],
     );
+    $connection->execute(
+        'DELETE FROM quota_resolution_windows WHERE account_id = ?',
+        [$this->quotaFixtureAccount],
+    );
+    $connection->execute(
+        'DELETE FROM quota_resolution_evidence WHERE account_id = ?',
+        [$this->quotaFixtureAccount],
+    );
     $connection->execute('DELETE FROM quota_attempts WHERE account_id = ?', [$this->quotaFixtureAccount]);
     $connection->execute('DELETE FROM quota_windows WHERE account_id = ?', [$this->quotaFixtureAccount]);
+    $connection->execute(
+        'DELETE FROM quota_configuration_period_windows WHERE account_id = ?',
+        [$this->quotaFixtureAccount],
+    );
     $connection->execute(
         'DELETE FROM quota_endpoint_weights WHERE configuration_id IN (SELECT configuration_id FROM quota_configurations WHERE account_id = ?)',
         [$this->quotaFixtureAccount],

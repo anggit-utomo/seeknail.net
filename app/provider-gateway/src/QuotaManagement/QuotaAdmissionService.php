@@ -27,6 +27,7 @@ final readonly class QuotaAdmissionService
         private ConnectionInterface $connection,
         private TransactionInterface $transaction,
         private QuotaClock $clock,
+        private ?QuotaResolutionAuthorizer $resolutionAuthorizer = null,
     ) {
     }
 
@@ -60,8 +61,9 @@ INSERT INTO quota_configurations (
     configuration_id, account_id, version, state, effective_at,
     daily_limit_state, daily_limit, daily_internal_limit, daily_reserve, daily_reset_timezone,
     period_limit_state, period_limit, period_internal_limit, period_reserve,
-    period_starts_at, period_ends_at, rate_limit_state, rate_limit, rate_window_seconds, rate_policy
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'UTC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    period_starts_at, period_ends_at, rate_limit_state, rate_limit, rate_window_seconds,
+    rate_policy, maximum_dispatch_duration_seconds
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'UTC', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (configuration_id) DO NOTHING
 SQL,
                 [
@@ -84,6 +86,7 @@ SQL,
                     $configuration->rateLimit,
                     $configuration->rateWindowSeconds,
                     $configuration->ratePolicy,
+                    $configuration->maximumDispatchDurationSeconds,
                 ],
             );
             $stored = $this->connection->query(
@@ -95,6 +98,60 @@ SQL,
                 || $stored['version'] !== $configuration->version
             ) {
                 throw new InvalidArgumentException('Quota configuration identity conflicts with immutable stored configuration.');
+            }
+
+            $periodDefinitions = [
+                new QuotaPeriodWindow(
+                    $configuration->periodStartsAt,
+                    $configuration->periodEndsAt,
+                    $configuration->periodLimitState,
+                    $configuration->periodLimit,
+                    $configuration->periodInternalLimit,
+                    $configuration->periodReserve,
+                ),
+                ...$configuration->additionalPeriodWindows,
+            ];
+            foreach ($periodDefinitions as $period) {
+                $windowId = QuotaIdentifier::fromName(implode("\x1f", [
+                    $configuration->accountId,
+                    $configuration->configurationId,
+                    'period',
+                    self::instant($period->startsAt),
+                    self::instant($period->endsAt),
+                ]));
+                $this->connection->execute(
+                    <<<'SQL'
+INSERT INTO quota_configuration_period_windows (
+    account_id, configuration_id, window_id, starts_at, ends_at,
+    limit_state, provider_limit, internal_limit, protected_reserve
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (configuration_id, starts_at) DO NOTHING
+SQL,
+                    [
+                        $configuration->accountId,
+                        $configuration->configurationId,
+                        $windowId,
+                        self::instant($period->startsAt),
+                        self::instant($period->endsAt),
+                        $period->limitState,
+                        $period->providerLimit,
+                        $period->internalLimit,
+                        $period->protectedReserve,
+                    ],
+                );
+                $storedPeriod = $this->connection->query(
+                    'SELECT window_id, ends_at, limit_state, provider_limit, internal_limit, protected_reserve FROM quota_configuration_period_windows WHERE configuration_id = ? AND starts_at = ?',
+                    [$configuration->configurationId, self::instant($period->startsAt)],
+                )[0] ?? null;
+                if ($storedPeriod === null
+                    || new DateTimeImmutable($storedPeriod['ends_at']) != $period->endsAt
+                    || $storedPeriod['limit_state'] !== $period->limitState
+                    || ($storedPeriod['provider_limit'] === null ? null : (int) $storedPeriod['provider_limit']) !== $period->providerLimit
+                    || (int) $storedPeriod['internal_limit'] !== $period->internalLimit
+                    || (int) $storedPeriod['protected_reserve'] !== $period->protectedReserve
+                ) {
+                    throw new InvalidArgumentException('Quota period window conflicts with immutable stored configuration.');
+                }
             }
 
             foreach ($configuration->endpointWeights as $operation => $weight) {
@@ -257,9 +314,9 @@ SQL,
                 $now,
                 'external_account',
             );
-            $windows = $this->ensureUnitWindows($accountId, $configuration, $now);
-            if (count($windows) !== 2) {
-                throw new InvalidArgumentException('External account consumption cannot be attributed to both active quota windows.');
+            $windows = $this->ensureUnitWindows($accountId, $configuration, $now, $now);
+            if (count($windows) < 2) {
+                throw new InvalidArgumentException('External account consumption cannot be attributed to every active quota window.');
             }
             foreach ($windows as $window) {
                 $this->connection->execute(
@@ -267,8 +324,8 @@ SQL,
                     [$units, $window['window_id']],
                 );
                 $this->connection->execute(
-                    "INSERT INTO quota_reservations (attempt_id, window_id, amount, state, created_at, updated_at) VALUES (?, ?, ?, 'confirmed', ?, ?)",
-                    [$attemptId, $window['window_id'], $units, self::instant($now), self::instant($now)],
+                    "INSERT INTO quota_reservations (account_id, attempt_id, window_id, amount, state, created_at, updated_at) VALUES (?, ?, ?, ?, 'confirmed', ?, ?)",
+                    [$accountId, $attemptId, $window['window_id'], $units, self::instant($now), self::instant($now)],
                 );
             }
             $this->connection->execute(
@@ -309,7 +366,7 @@ SQL,
                 }
                 $this->lockAccount($attemptHint['account_id']);
                 $attempt = $this->findAttempt($attemptId, true);
-                if ($attempt === null || !in_array($attempt['state'], ['dispatch_authorized', 'uncertain'], true)) {
+                if ($attempt === null) {
                     return QuotaAdmissionDisposition::UNCERTAIN;
                 }
 
@@ -325,6 +382,16 @@ SQL,
                     $quota->retryAfterSeconds->state->value,
                     $quota->retryAfterSeconds->value,
                 ], JSON_THROW_ON_ERROR));
+                $alreadyObserved = $this->connection->query(
+                    'SELECT 1 AS present FROM quota_observations WHERE attempt_id = ? AND observation_fingerprint = ?',
+                    [$attemptId, $observationFingerprint],
+                ) !== [];
+                if ($attempt['state'] === 'confirmed' && $alreadyObserved) {
+                    return QuotaAdmissionDisposition::ADMITTED;
+                }
+                if (!in_array($attempt['state'], ['dispatch_authorized', 'uncertain'], true)) {
+                    return QuotaAdmissionDisposition::UNCERTAIN;
+                }
                 $observationId = QuotaIdentifier::fromName($attemptId . "\x1f" . $observationFingerprint);
                 $chargeConfidence = $httpStatus === 200 && $errorKind === null ? 'confirmed' : 'potential';
                 $this->connection->execute(
@@ -388,9 +455,29 @@ SQL,
 
                 if ($httpStatus === 200 && $errorKind === null) {
                     $reservations = $this->connection->query(
-                        "SELECT window_id, amount FROM quota_reservations WHERE attempt_id = ? AND state = 'potential' ORDER BY window_id",
+                        <<<'SQL'
+SELECT r.window_id, r.amount, w.window_kind
+FROM quota_reservations r
+JOIN quota_windows w ON w.window_id = r.window_id
+WHERE r.attempt_id = ? AND r.state = 'potential'
+ORDER BY w.window_kind, w.starts_at, w.window_id
+SQL,
                         [$attemptId],
                     );
+                    $windowCounts = [];
+                    foreach ($reservations as $reservation) {
+                        $windowCounts[$reservation['window_kind']] = ($windowCounts[$reservation['window_kind']] ?? 0) + 1;
+                    }
+                    if (($windowCounts['daily'] ?? 0) !== 1
+                        || ($windowCounts['period'] ?? 0) !== 1
+                    ) {
+                        $this->connection->execute(
+                            "UPDATE quota_attempts SET state = 'uncertain', outcome_code = 'CHARGE_WINDOW_ATTRIBUTION_UNCERTAIN', response_status = ?, updated_at = ? WHERE attempt_id = ?",
+                            [$httpStatus, self::instant($now), $attemptId],
+                        );
+
+                        return QuotaAdmissionDisposition::UNCERTAIN;
+                    }
                     foreach ($reservations as $reservation) {
                         $this->connection->execute(
                             'UPDATE quota_windows SET potential_units = potential_units - ?, consumed_units = consumed_units + ? WHERE window_id = ? AND potential_units >= ?',
@@ -432,26 +519,88 @@ SQL,
         }
     }
 
-    public function resolveUncertain(
-        string $attemptId,
-        bool $wasCharged,
-        string $evidenceRef,
-    ): bool {
-        if (trim($evidenceRef) === '') {
-            throw new InvalidArgumentException('Uncertain quota consumption requires explicit reconciliation evidence.');
-        }
-
-        return $this->transaction->transaction(function () use ($attemptId, $wasCharged, $evidenceRef): bool {
+    public function resolveUncertain(QuotaResolutionEvidence $evidence): bool
+    {
+        return $this->transaction->transaction(function () use ($evidence): bool {
+            $attemptId = $evidence->attemptId;
             $attempt = $this->lockAttemptAndAccount($attemptId);
             if ($attempt === null || $attempt['state'] !== 'uncertain') {
                 return false;
             }
             $now = $this->clock->now();
             $reservations = $this->connection->query(
-                "SELECT window_id, amount FROM quota_reservations WHERE attempt_id = ? AND state = 'potential' ORDER BY window_id",
+                <<<'SQL'
+SELECT r.window_id, r.amount, w.window_kind
+FROM quota_reservations r
+JOIN quota_windows w ON w.window_id = r.window_id
+WHERE r.attempt_id = ? AND r.state = 'potential'
+ORDER BY w.window_kind, w.starts_at, w.window_id
+SQL,
                 [$attemptId],
             );
+            $candidateWindowIds = array_column($reservations, 'window_id');
+            $authorizer = $this->resolutionAuthorizer;
+            if ($authorizer === null
+                || !$authorizer->authorizes(
+                    $evidence,
+                    $attempt['account_id'],
+                    $attemptId,
+                    $candidateWindowIds,
+                )
+                || $evidence->issuedAt > $now
+                || $evidence->issuedAt < new DateTimeImmutable($attempt['dispatched_at'])
+            ) {
+                return false;
+            }
+            $chargedWindowIds = $evidence->chargedWindowIds;
+            if ($evidence->disposition === QuotaResolutionDisposition::CONFIRMED_CHARGE) {
+                $kindByWindow = [];
+                foreach ($reservations as $reservation) {
+                    $kindByWindow[$reservation['window_id']] = $reservation['window_kind'];
+                }
+                $chargedKinds = array_map(
+                    static fn (string $windowId): string => $kindByWindow[$windowId] ?? '',
+                    $chargedWindowIds,
+                );
+                if (count(array_filter($chargedKinds, static fn (string $kind): bool => $kind === 'daily')) !== 1
+                    || count(array_filter($chargedKinds, static fn (string $kind): bool => $kind === 'period')) !== 1
+                    || count($chargedKinds) !== 2
+                ) {
+                    return false;
+                }
+            }
+            $evidenceId = QuotaIdentifier::fromName($attemptId . "\x1f" . $evidence->evidenceReference);
+            $this->connection->execute(
+                <<<'SQL'
+INSERT INTO quota_resolution_evidence (
+    evidence_id, account_id, attempt_id, disposition, evidence_reference, issued_at, recorded_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (attempt_id, evidence_reference) DO NOTHING
+SQL,
+                [
+                    $evidenceId,
+                    $attempt['account_id'],
+                    $attemptId,
+                    $evidence->disposition->value,
+                    $evidence->evidenceReference,
+                    self::instant($evidence->issuedAt),
+                    self::instant($now),
+                ],
+            );
+            foreach ($candidateWindowIds as $windowId) {
+                $this->connection->execute(
+                    "INSERT INTO quota_resolution_windows (evidence_id, account_id, window_id, role) VALUES (?, ?, ?, 'candidate') ON CONFLICT DO NOTHING",
+                    [$evidenceId, $attempt['account_id'], $windowId],
+                );
+            }
+            foreach ($chargedWindowIds as $windowId) {
+                $this->connection->execute(
+                    "INSERT INTO quota_resolution_windows (evidence_id, account_id, window_id, role) VALUES (?, ?, ?, 'charged') ON CONFLICT DO NOTHING",
+                    [$evidenceId, $attempt['account_id'], $windowId],
+                );
+            }
             foreach ($reservations as $reservation) {
+                $wasCharged = in_array($reservation['window_id'], $chargedWindowIds, true);
                 if ($wasCharged) {
                     $this->connection->execute(
                         'UPDATE quota_windows SET potential_units = potential_units - ?, consumed_units = consumed_units + ? WHERE window_id = ? AND potential_units >= ?',
@@ -468,22 +617,27 @@ SQL,
                         [$reservation['amount'], $reservation['window_id'], $reservation['amount']],
                     );
                 }
+                $this->connection->execute(
+                    'UPDATE quota_reservations SET state = ?, updated_at = ? WHERE attempt_id = ? AND window_id = ? AND state = ?',
+                    [
+                        $wasCharged ? 'confirmed' : 'released',
+                        self::instant($now),
+                        $attemptId,
+                        $reservation['window_id'],
+                        'potential',
+                    ],
+                );
             }
-            $this->connection->execute(
-                'UPDATE quota_reservations SET state = ?, updated_at = ? WHERE attempt_id = ? AND state = ?',
-                [
-                    $wasCharged ? 'confirmed' : 'released',
-                    self::instant($now),
-                    $attemptId,
-                    'potential',
-                ],
-            );
             $this->connection->execute(
                 'UPDATE quota_attempts SET state = ?, outcome_code = ?, resolution_evidence_ref = ?, updated_at = ?, completed_at = ? WHERE attempt_id = ?',
                 [
-                    $wasCharged ? 'confirmed' : 'released',
-                    $wasCharged ? 'CHARGE_CONFIRMED' : 'PROVEN_NOT_CHARGED',
-                    $evidenceRef,
+                    $evidence->disposition === QuotaResolutionDisposition::CONFIRMED_CHARGE
+                        ? 'confirmed'
+                        : 'released',
+                    $evidence->disposition === QuotaResolutionDisposition::CONFIRMED_CHARGE
+                        ? 'CHARGE_CONFIRMED'
+                        : 'PROVEN_NOT_CHARGED',
+                    $evidence->evidenceReference,
                     self::instant($now),
                     self::instant($now),
                     $attemptId,
@@ -632,25 +786,9 @@ SQL,
             [$charge, $intent->attemptId],
         );
 
-        if ($now < new DateTimeImmutable($configuration['period_starts_at'])
-            || $now >= new DateTimeImmutable($configuration['period_ends_at'])
-        ) {
-            $retryAt = $now < new DateTimeImmutable($configuration['period_starts_at'])
-                ? new DateTimeImmutable($configuration['period_starts_at'])
-                : null;
-            $this->setAdmissionState($intent->attemptId, 'deferred', 'PERIOD_WINDOW_UNAVAILABLE', $now);
-
-            return new QuotaAdmissionResult(
-                QuotaAdmissionDisposition::DEFERRED,
-                $intent->attemptId,
-                'PERIOD_WINDOW_UNAVAILABLE',
-                0,
-                $retryAt,
-            );
-        }
-
-        $windows = $this->ensureUnitWindows($intent->accountId, $configuration, $now);
-        if (count($windows) !== 2) {
+        $dispatchThrough = $now->modify('+' . (int) $configuration['maximum_dispatch_duration_seconds'] . ' seconds');
+        $windows = $this->ensureUnitWindows($intent->accountId, $configuration, $now, $dispatchThrough);
+        if (count($windows) < 2) {
             $this->setAdmissionState($intent->attemptId, 'blocked', 'WINDOW_CONFIGURATION_UNKNOWN', $now);
 
             return $this->blocked($intent->attemptId, 'WINDOW_CONFIGURATION_UNKNOWN');
@@ -705,8 +843,8 @@ SQL,
                 throw new InvalidArgumentException('Quota window changed during account-serialized admission.');
             }
             $this->connection->execute(
-                "INSERT INTO quota_reservations (attempt_id, window_id, amount, state, created_at, updated_at) VALUES (?, ?, ?, 'reserved', ?, ?)",
-                [$intent->attemptId, $window['window_id'], $charge, self::instant($now), self::instant($now)],
+                "INSERT INTO quota_reservations (account_id, attempt_id, window_id, amount, state, created_at, updated_at) VALUES (?, ?, ?, ?, 'reserved', ?, ?)",
+                [$intent->accountId, $intent->attemptId, $window['window_id'], $charge, self::instant($now), self::instant($now)],
             );
         }
         $this->connection->execute(
@@ -789,17 +927,6 @@ SQL,
                 'LIMIT_UNKNOWN',
             );
         }
-        if ($now < new DateTimeImmutable($configuration['period_starts_at'])
-            || $now >= new DateTimeImmutable($configuration['period_ends_at'])
-        ) {
-            return new QuotaDispatchAuthorization(
-                QuotaAdmissionDisposition::DEFERRED,
-                $attemptId,
-                null,
-                0,
-                'PERIOD_WINDOW_UNAVAILABLE',
-            );
-        }
         $rateEvent = $this->connection->query(
             'SELECT event_at FROM quota_rate_events WHERE attempt_id = ? AND state = ? FOR UPDATE',
             [$attemptId, 'reserved'],
@@ -844,10 +971,15 @@ SQL,
         // A request delayed across UTC midnight is re-reserved against the new
         // daily window before the old, known-undispatched reservation is released.
         $currentWindows = $this->lockWindows(array_column(
-            $this->ensureUnitWindows($attempt['account_id'], $configuration, $now),
+            $this->ensureUnitWindows(
+                $attempt['account_id'],
+                $configuration,
+                $now,
+                $now->modify('+' . (int) $configuration['maximum_dispatch_duration_seconds'] . ' seconds'),
+            ),
             'window_id',
         ));
-        if (count($currentWindows) !== 2) {
+        if (count($currentWindows) < 2) {
             return new QuotaDispatchAuthorization(
                 QuotaAdmissionDisposition::BLOCKED,
                 $attemptId,
@@ -892,8 +1024,8 @@ SQL,
                 throw new InvalidArgumentException('Boundary reservation changed during account-serialized authorization.');
             }
             $this->connection->execute(
-                "INSERT INTO quota_reservations (attempt_id, window_id, amount, state, created_at, updated_at) VALUES (?, ?, ?, 'reserved', ?, ?)",
-                [$attemptId, $window['window_id'], $amount, self::instant($now), self::instant($now)],
+                "INSERT INTO quota_reservations (account_id, attempt_id, window_id, amount, state, created_at, updated_at) VALUES (?, ?, ?, ?, 'reserved', ?, ?)",
+                [$attempt['account_id'], $attemptId, $window['window_id'], $amount, self::instant($now), self::instant($now)],
             );
         }
         $currentWindowIds = array_fill_keys(array_column($currentWindows, 'window_id'), true);
@@ -914,7 +1046,7 @@ SQL,
             "SELECT window_id, amount FROM quota_reservations WHERE attempt_id = ? AND state = 'reserved' ORDER BY window_id",
             [$attemptId],
         );
-        if (count($reservations) !== 2) {
+        if (count($reservations) !== count($currentWindowIds)) {
             throw new InvalidArgumentException('Current multi-window reservations are not complete.');
         }
         $currentWindows = $this->lockWindows(array_column($reservations, 'window_id'));
@@ -926,7 +1058,9 @@ SQL,
                 - (int) $window['reserved_units'];
             $providerCapacity = $window['provider_remaining_floor'] === null
                 ? PHP_INT_MAX
-                : (int) $window['provider_remaining_floor'] - (int) $window['reserved_units'];
+                : (int) $window['provider_remaining_floor']
+                    - (int) $window['reserved_units']
+                    - (int) $window['potential_units'];
             if ($ordinaryCapacity < 0 || $providerCapacity < 0) {
                 return new QuotaDispatchAuthorization(
                     QuotaAdmissionDisposition::DEFERRED,
@@ -1029,30 +1163,80 @@ SQL,
     /**
      * @return list<array<string, mixed>>
      */
-    private function ensureUnitWindows(string $accountId, array $configuration, DateTimeImmutable $now): array
-    {
-        $now = $now->setTimezone(new DateTimeZone('UTC'));
-        $dayStart = $now->setTime(0, 0, 0, 0);
-        $definitions = [
-            [
+    private function ensureUnitWindows(
+        string $accountId,
+        array $configuration,
+        DateTimeImmutable $from,
+        DateTimeImmutable $through,
+    ): array {
+        $from = $from->setTimezone(new DateTimeZone('UTC'));
+        $through = $through->setTimezone(new DateTimeZone('UTC'));
+        if ($through < $from) {
+            throw new InvalidArgumentException('Quota exposure interval cannot run backwards.');
+        }
+
+        $definitions = [];
+        $dayStart = $from->setTime(0, 0, 0, 0);
+        $lastDayStart = $through->setTime(0, 0, 0, 0);
+        while ($dayStart <= $lastDayStart) {
+            $definitions[] = [
                 'kind' => 'daily',
+                'window_id' => QuotaIdentifier::fromName(implode("\x1f", [
+                    $accountId,
+                    'daily',
+                    self::instant($dayStart),
+                    self::instant($dayStart->modify('+1 day')),
+                ])),
                 'start' => $dayStart,
                 'end' => $dayStart->modify('+1 day'),
                 'state' => $configuration['daily_limit_state'],
                 'provider_limit' => $configuration['daily_limit'],
                 'internal_limit' => (int) $configuration['daily_internal_limit'],
                 'reserve' => (int) $configuration['daily_reserve'],
-            ],
+            ];
+            $dayStart = $dayStart->modify('+1 day');
+        }
+
+        $periods = $this->connection->query(
+            <<<'SQL'
+SELECT window_id, starts_at, ends_at, limit_state, provider_limit, internal_limit, protected_reserve
+FROM quota_configuration_period_windows
+WHERE configuration_id = ?
+  AND starts_at <= ?
+  AND ends_at > ?
+ORDER BY starts_at, window_id
+SQL,
             [
-                'kind' => 'period',
-                'start' => new DateTimeImmutable($configuration['period_starts_at']),
-                'end' => new DateTimeImmutable($configuration['period_ends_at']),
-                'state' => $configuration['period_limit_state'],
-                'provider_limit' => $configuration['period_limit'],
-                'internal_limit' => (int) $configuration['period_internal_limit'],
-                'reserve' => (int) $configuration['period_reserve'],
+                $configuration['configuration_id'],
+                self::instant($through),
+                self::instant($from),
             ],
-        ];
+        );
+        $cursor = $from;
+        foreach ($periods as $period) {
+            $periodStart = new DateTimeImmutable($period['starts_at']);
+            $periodEnd = new DateTimeImmutable($period['ends_at']);
+            if ($periodStart > $cursor) {
+                throw new InvalidArgumentException('Subscription period schedule has an attribution gap.');
+            }
+            $definitions[] = [
+                'kind' => 'period',
+                'window_id' => $period['window_id'],
+                'start' => $periodStart,
+                'end' => $periodEnd,
+                'state' => $period['limit_state'],
+                'provider_limit' => $period['provider_limit'],
+                'internal_limit' => (int) $period['internal_limit'],
+                'reserve' => (int) $period['protected_reserve'],
+            ];
+            if ($periodEnd > $cursor) {
+                $cursor = $periodEnd;
+            }
+        }
+        if ($periods === [] || $cursor <= $through) {
+            throw new InvalidArgumentException('Subscription period schedule does not cover the full possible charging interval.');
+        }
+
         $rows = [];
         foreach ($definitions as $definition) {
             $capacity = $definition['state'] === 'known'
@@ -1060,12 +1244,6 @@ SQL,
                 : $definition['internal_limit'];
             $start = self::instant($definition['start']);
             $end = self::instant($definition['end']);
-            $windowId = QuotaIdentifier::fromName(implode("\x1f", [
-                $accountId,
-                $definition['kind'],
-                $start,
-                $end,
-            ]));
             $this->connection->execute(
                 <<<'SQL'
 INSERT INTO quota_windows (
@@ -1079,7 +1257,7 @@ SET configuration_id = EXCLUDED.configuration_id,
     protected_reserve = EXCLUDED.protected_reserve
 SQL,
                 [
-                    $windowId,
+                    $definition['window_id'],
                     $accountId,
                     $configuration['configuration_id'],
                     $definition['kind'],
@@ -1090,7 +1268,7 @@ SQL,
                     $definition['reserve'],
                 ],
             );
-            $rows[] = ['window_id' => $windowId];
+            $rows[] = ['window_id' => $definition['window_id']];
         }
 
         return $rows;
@@ -1118,7 +1296,12 @@ SQL,
             - (int) $window['potential_units']
             - (int) $window['reserved_units'];
         if ($window['provider_remaining_floor'] !== null) {
-            $remaining = min($remaining, (int) $window['provider_remaining_floor'] - (int) $window['reserved_units']);
+            $remaining = min(
+                $remaining,
+                (int) $window['provider_remaining_floor']
+                    - (int) $window['reserved_units']
+                    - (int) $window['potential_units'],
+            );
         }
 
         return $remaining >= $amount;

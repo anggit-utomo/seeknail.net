@@ -16,6 +16,12 @@ use App\ProviderGateway\Exception\ProviderErrorKind;
 use App\ProviderGateway\Exception\ProviderException;
 use App\ProviderGateway\Json\LosslessJsonCodec;
 use App\ProviderGateway\Response\ResponseCompleteness;
+use App\ProviderGateway\QuotaManagement\FrozenQuotaClock;
+use App\ProviderGateway\QuotaManagement\QuotaAdmissionService;
+use App\ProviderGateway\QuotaManagement\QuotaAttemptIntent;
+use App\ProviderGateway\QuotaManagement\QuotaConfiguration;
+use App\ProviderGateway\QuotaManagement\QuotaControlledProvider;
+use App\ProviderGateway\QuotaManagement\QuotaDispatchDisposition;
 use App\ProviderGateway\Transport\MockTransport;
 use App\ProviderGateway\Transport\TransportResponse;
 use Marko\Testing\Database\RefreshDatabase;
@@ -206,6 +212,85 @@ it('ingests a complete synthetic daily scope and replays idempotently without pr
     foreach ($heads as $head) {
         expect((int) $head['generation'])->toBe(1);
     }
+});
+
+it('integrates quota-controlled synthetic provider dispatch with candle ingestion without promoting provider completeness', function (): void {
+    $clock = new FrozenQuotaClock(new DateTimeImmutable('2037-03-22T12:00:00Z'));
+    $quota = new QuotaAdmissionService(
+        $this->database->connection(),
+        $this->database->transaction(),
+        $clock,
+    );
+    $quota->configure(new QuotaConfiguration(
+        'a1000000-0000-4000-8000-000000000099',
+        'SYNTHETIC_FIXTURE',
+        'synthetic-ingestion-integration-account',
+        'a2000000-0000-4000-8000-000000000099',
+        'synthetic-ingestion-integration-v1',
+        $clock->now(),
+        'known',
+        50,
+        50,
+        0,
+        'known',
+        200,
+        200,
+        0,
+        new DateTimeImmutable('2037-03-01T00:00:00Z'),
+        new DateTimeImmutable('2037-04-01T00:00:00Z'),
+        'known',
+        30,
+        60,
+        'sliding',
+        ['candles' => 2],
+    ));
+    $payload = '{"candles":[' . implode(',', array_map(
+        static fn (int $index): string => sprintf(
+            '{"time":%d,"open":10.00000000000000000001,"high":12.00000000000000000002,"low":9.00000000000000000001,"close":11.00000000000000000001,"volume":0}',
+            1000 + $index,
+        ),
+        range(1, 21),
+    )) . '],"meta":{"requested":21,"returned":21}}';
+    $transport = new MockTransport([
+        new TransportResponse(
+            200,
+            ['X-Quota-Remaining' => '48', 'X-Quota-Period-Remaining' => '198'],
+            $payload,
+        ),
+    ]);
+    $provider = new QuotaControlledProvider(
+        $quota,
+        new EquticksAdapter($transport, new LosslessJsonCodec()),
+    );
+    $intent = new QuotaAttemptIntent(
+        'a1000000-0000-4000-8000-000000000099',
+        'a3000000-0000-4000-8000-000000000099',
+        'candles',
+        'synthetic-quota-ingestion-integration',
+        hash('sha256', 'synthetic quota ingestion integration request'),
+    );
+    $dispatch = $provider->candles($intent, 'IDX:TEST01', 'D', 21);
+    $ingestion = $this->database->application()->container
+        ->get(CandleIngestionService::class)
+        ->ingest($dispatch->response, evidenceFor($this->dates));
+    $quotaState = $this->connection->query(
+        'SELECT state FROM quota_attempts WHERE attempt_id = ?',
+        [$intent->attemptId],
+    )[0]['state'];
+    $accounting = $this->connection->query(
+        "SELECT sum(consumed_units) AS consumed, sum(potential_units) AS potential FROM quota_windows WHERE account_id = ?",
+        ['a1000000-0000-4000-8000-000000000099'],
+    )[0];
+
+    expect($dispatch->disposition)->toBe(QuotaDispatchDisposition::DISPATCHED)
+        ->and($dispatch->response)->toBeInstanceOf(\App\ProviderGateway\Response\CandlesResponse::class)
+        ->and($ingestion->disposition)->toBe(IngestionDisposition::ACCEPT)
+        ->and($ingestion->persistedCount)->toBe(21)
+        ->and($ingestion->providerCompleteness)->toBe(ResponseCompleteness::UNKNOWN)
+        ->and($quotaState)->toBe('confirmed')
+        ->and((int) $accounting['consumed'])->toBe(4)
+        ->and((int) $accounting['potential'])->toBe(0)
+        ->and($transport->requests())->toHaveCount(1);
 });
 
 it('keeps missing expected sessions in the denominator and blocks readiness', function (): void {

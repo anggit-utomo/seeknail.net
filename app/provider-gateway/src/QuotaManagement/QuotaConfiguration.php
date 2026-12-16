@@ -11,6 +11,7 @@ final readonly class QuotaConfiguration
 {
     /**
      * @param array<string, int|null> $endpointWeights Null means unknown charging weight.
+     * @param list<QuotaPeriodWindow> $additionalPeriodWindows Explicit following subscription windows for boundary exposure.
      */
     public function __construct(
         public string $accountId,
@@ -35,6 +36,8 @@ final readonly class QuotaConfiguration
         public string $ratePolicy,
         public array $endpointWeights,
         public string $status = 'active',
+        public int $maximumDispatchDurationSeconds = 0,
+        public array $additionalPeriodWindows = [],
     ) {
         foreach ([$accountId, $configurationId] as $id) {
             if (preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/i', $id) !== 1) {
@@ -63,6 +66,29 @@ final readonly class QuotaConfiguration
         self::assertLimit($periodLimitState, $periodLimit, $periodInternalLimit, $periodReserve, 'period');
         if ($rateLimit < 1 || $rateWindowSeconds < 1) {
             throw new InvalidArgumentException('Configured sliding rate limits must be positive.');
+        }
+        if ($maximumDispatchDurationSeconds < 0) {
+            throw new InvalidArgumentException('Maximum dispatch duration cannot be negative.');
+        }
+        $periodWindows = [
+            new QuotaPeriodWindow(
+                $periodStartsAt,
+                $periodEndsAt,
+                $periodLimitState,
+                $periodLimit,
+                $periodInternalLimit,
+                $periodReserve,
+            ),
+            ...$additionalPeriodWindows,
+        ];
+        $previousEnd = null;
+        foreach ($periodWindows as $periodWindow) {
+            if (!$periodWindow instanceof QuotaPeriodWindow
+                || ($previousEnd !== null && $periodWindow->startsAt < $previousEnd)
+            ) {
+                throw new InvalidArgumentException('Additional period windows must be explicit and non-overlapping.');
+            }
+            $previousEnd = $periodWindow->endsAt;
         }
         foreach ($endpointWeights as $operation => $weight) {
             if (!is_string($operation) || $operation === ''
