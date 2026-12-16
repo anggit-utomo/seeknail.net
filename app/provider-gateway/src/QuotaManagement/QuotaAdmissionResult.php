@@ -1,0 +1,19 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\ProviderGateway\QuotaManagement;
+
+use DateTimeImmutable;
+
+final readonly class QuotaAdmissionResult
+{
+    public function __construct(
+        public QuotaAdmissionDisposition $disposition,
+        public string $attemptId,
+        public string $reasonCode,
+        public int $reservationCount,
+        public ?DateTimeImmutable $retryAt = null,
+    ) {
+    }
+}
