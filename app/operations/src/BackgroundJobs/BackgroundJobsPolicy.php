@@ -28,6 +28,8 @@ final readonly class BackgroundJobsPolicy
         public int $providerTimeoutSeconds,
         public int $logicalDeadlineSeconds,
         public int $workerTimeoutSeconds = 45,
+        public int $cohortPacingSeconds = 60,
+        public int $protectedMandatoryReserve = 1,
     ) {
         if (
             $schedulerTickSeconds < 1
@@ -47,6 +49,9 @@ final readonly class BackgroundJobsPolicy
             || $providerTimeoutSeconds < 1
             || $providerTimeoutSeconds >= $workerTimeoutSeconds
             || $logicalDeadlineSeconds <= $providerTimeoutSeconds
+            || $cohortPacingSeconds < 1
+            || $protectedMandatoryReserve < 1
+            || $protectedMandatoryReserve > $bootstrapCohortSize
         ) {
             throw new InvalidArgumentException('Background job policy violates its configured bounds.');
         }
@@ -71,6 +76,8 @@ final readonly class BackgroundJobsPolicy
             providerMaximumRetryDelaySeconds: 60,
             providerTimeoutSeconds: 15,
             logicalDeadlineSeconds: 300,
+            cohortPacingSeconds: 60,
+            protectedMandatoryReserve: 1,
         );
     }
 
@@ -93,6 +100,8 @@ final readonly class BackgroundJobsPolicy
             providerMaximumRetryDelaySeconds: $config->getInt('background_jobs.provider_maximum_retry_delay_seconds'),
             providerTimeoutSeconds: $config->getInt('background_jobs.provider_timeout_seconds'),
             logicalDeadlineSeconds: $config->getInt('background_jobs.logical_deadline_seconds'),
+            cohortPacingSeconds: $config->getInt('background_jobs.cohort_pacing_seconds'),
+            protectedMandatoryReserve: $config->getInt('background_jobs.protected_mandatory_reserve'),
         );
     }
 

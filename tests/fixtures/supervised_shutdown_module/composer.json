@@ -1,0 +1,19 @@
+{
+    "name": "seeknail/supervised-shutdown-fixture",
+    "type": "marko-module",
+    "require": {
+        "seeknail/market-data": "*",
+        "seeknail/operations": "*",
+        "seeknail/provider-gateway": "*"
+    },
+    "autoload": {
+        "psr-4": {
+            "Tests\\SupervisedShutdown\\": "src/"
+        }
+    },
+    "extra": {
+        "marko": {
+            "module": true
+        }
+    }
+}

@@ -11,6 +11,7 @@ use App\Operations\BackgroundJobs\WorkIntentConsumer;
 use App\Operations\BackgroundJobs\WorkIntentHandlerInterface;
 use App\Operations\BackgroundJobs\WorkClaim;
 use App\Operations\BackgroundJobs\WorkExecutionResult;
+use App\Operations\BackgroundJobs\WorkIntentJob;
 use Marko\Queue\QueueConfig;
 use Marko\Queue\ProcessControlInterface;
 use Marko\Queue\FailedJobHandlerInterface;
@@ -22,6 +23,7 @@ use App\MarketData\Ingestion\DurableIngestionState;
 use App\Operations\BackgroundJobs\BackgroundJobsPolicy;
 use App\Operations\BackgroundJobs\OutboxRelay;
 use App\Operations\BackgroundJobs\ScheduleOccurrenceService;
+use App\Operations\BackgroundJobs\WorkloadScopeService;
 use Marko\Testing\Fake\FakeClock;
 use Marko\Testing\Fake\FakeQueue;
 use Marko\Queue\QueueInterface;
@@ -563,6 +565,225 @@ it('serializes independent expired-claim recovery workers without duplicate reco
     }
 });
 
+it('recovers actual worker-process crashes before commit and after commit before native acknowledgment', function (): void {
+    $runUntilMarker = static function (array $command, string $marker): array {
+        $process = proc_open(
+            $command,
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+            dirname(__DIR__),
+            getenv(),
+        );
+        if (!is_resource($process)) {
+            throw new RuntimeException('Could not start the independent synthetic worker process.');
+        }
+        fclose($pipes[0]);
+        $deadline = microtime(true) + 10;
+        while (!is_file($marker) && microtime(true) < $deadline) {
+            $status = proc_get_status($process);
+            if (!$status['running']) {
+                $stdout = stream_get_contents($pipes[1]);
+                $stderr = stream_get_contents($pipes[2]);
+                throw new RuntimeException(
+                    'Synthetic worker exited before its crash barrier (booted='
+                    . (is_file($marker . '.boot') ? 'yes' : 'no')
+                    . ', entered=' . (is_file($marker . '.entered') ? 'yes' : 'no')
+                    . ', exit=' . $status['exitcode'] . '): stdout=' . $stdout . '; stderr=' . $stderr,
+                );
+            }
+            usleep(1000);
+        }
+        if (!is_file($marker)) {
+            proc_terminate($process, 9);
+            $stderr = stream_get_contents($pipes[2]);
+            throw new RuntimeException('Synthetic worker did not reach its crash barrier: ' . $stderr);
+        }
+
+        return [$process, $pipes];
+    };
+    $killProcess = static function (array $child): void {
+        [$process, $pipes] = $child;
+        if (is_resource($process)) {
+            proc_terminate($process, 9);
+            foreach ([1, 2] as $index) {
+                if (is_resource($pipes[$index])) {
+                    fclose($pipes[$index]);
+                }
+            }
+            proc_close($process);
+        }
+    };
+    $barrier = sys_get_temp_dir() . '/m026-process-crash-' . bin2hex(random_bytes(8));
+    if (!mkdir($barrier, 0700)) {
+        throw new RuntimeException('Could not create the process-crash test barrier directory.');
+    }
+    $children = [];
+    $workIds = [];
+    $queueName = null;
+
+    try {
+        // Crash with a committed dispatch reservation and an open, uncommitted
+        // effect transaction. PostgreSQL must roll back only the latter.
+        $crashAt = new DateTimeImmutable('2037-03-01T00:00:00Z');
+        $beforeCommit = $this->work->enqueue(new WorkIntentRequest(
+            logicalKey: 'synthetic:process-crash-before-commit:' . bin2hex(random_bytes(6)),
+            jobType: 'synthetic.process_crash',
+            targetId: 'IDX:CRASH-BEFORE',
+            generation: 1,
+            schemaVersion: 1,
+            availableAt: $crashAt,
+            deadlineAt: $crashAt->modify('+300 seconds'),
+        ));
+        $workIds[] = $beforeCommit->workId;
+        $this->transaction->commit();
+        $beforeMarker = $barrier . '/before-commit';
+        $children[] = $runUntilMarker([
+            PHP_BINARY,
+            __DIR__ . '/fixtures/crash_before_effect_commit.php',
+            $beforeCommit->workId,
+            $crashAt->format(DATE_ATOM),
+            $beforeMarker,
+        ], $beforeMarker);
+        $crashEvidence = json_decode((string) file_get_contents($beforeMarker), true, flags: JSON_THROW_ON_ERROR);
+        $attemptId = $crashEvidence['attempt_id'];
+        $killProcess($children[array_key_last($children)]);
+        $children[array_key_last($children)] = [null, []];
+
+        $crashedState = $this->connection->query(
+            'SELECT state, outcome_code, external_attempts, deadline_at FROM work_intents WHERE work_id = ?',
+            [$beforeCommit->workId],
+        )[0];
+        expect($crashedState['state'])->toBe('running')
+            ->and($crashedState['outcome_code'])->toBeNull()
+            ->and((int) $crashedState['external_attempts'])->toBe(1)
+            ->and((new DateTimeImmutable($crashedState['deadline_at']))->getTimestamp())
+            ->toBe($crashAt->getTimestamp() + 300)
+            ->and($this->work->latestExternalAttemptState($beforeCommit->workId))->toBe('dispatched');
+
+        $recoveryAt = $crashAt->modify('+61 seconds');
+        expect($this->work->reconcileExpired($recoveryAt))->toBe(1)
+            ->and($this->connection->query(
+                'SELECT state, external_attempts, deadline_at FROM work_intents WHERE work_id = ?',
+                [$beforeCommit->workId],
+            )[0]['state'])->toBe('reconcile')
+            ->and($this->work->claim(
+                $beforeCommit->workId,
+                '53000000-0000-4000-8000-000000000001',
+                $recoveryAt,
+                expectedWorkGeneration: 1,
+            ))->toBeNull()
+            ->and($this->work->complete(new WorkClaim(
+                $beforeCommit->workId,
+                '51000000-0000-4000-8000-000000000001',
+                $crashEvidence['lease_token'],
+                1,
+                (int) $crashEvidence['lease_generation'],
+                $crashAt->modify('+60 seconds'),
+            ), 'STALE_PROCESS_MUST_NOT_COMPLETE'))->toBeFalse()
+            ->and($this->connection->query(
+                'SELECT attempt_id, state FROM work_attempts WHERE work_id = ?',
+                [$beforeCommit->workId],
+            )[0]['attempt_id'])->toBe($attemptId)
+            ->and($this->connection->query(
+                'SELECT state FROM work_attempts WHERE work_id = ?',
+                [$beforeCommit->workId],
+            )[0]['state'])->toBe('dispatched')
+            ->and((int) $this->connection->query(
+                'SELECT external_attempts FROM work_intents WHERE work_id = ?',
+                [$beforeCommit->workId],
+            )[0]['external_attempts'])->toBe(1);
+
+        // A second real Marko worker commits its domain outcome, then is killed
+        // while still inside handle(), before the native queue can acknowledge.
+        $ackAt = new DateTimeImmutable('now', new DateTimeZone('UTC'));
+        $afterCommit = $this->work->enqueue(new WorkIntentRequest(
+            logicalKey: 'synthetic:process-crash-after-commit:' . bin2hex(random_bytes(6)),
+            jobType: 'synthetic.process_crash',
+            targetId: 'IDX:CRASH-AFTER',
+            generation: 1,
+            schemaVersion: 1,
+            availableAt: $ackAt,
+            deadlineAt: $ackAt->modify('+300 seconds'),
+        ));
+        $workIds[] = $afterCommit->workId;
+        $queueName = 'm026-crash-' . bin2hex(random_bytes(5));
+        $queue = $this->database->application()->container->get(QueueInterface::class);
+        $queued = $queue->push(new WorkIntentJob($afterCommit->workId, 1), $queueName);
+        expect($queued->pushed)->toBeTrue();
+
+        $afterMarker = $barrier . '/after-commit';
+        $children[] = $runUntilMarker([
+            PHP_BINARY,
+            __DIR__ . '/fixtures/crash_after_effect_commit_before_ack.php',
+            $afterCommit->workId,
+            $queueName,
+            $ackAt->format('Y-m-d\TH:i:s.uP'),
+            $afterMarker,
+        ], $afterMarker);
+        $killProcess($children[array_key_last($children)]);
+        $children[array_key_last($children)] = [null, []];
+
+        $committedOutcome = $this->connection->query(
+            'SELECT state, outcome_code, external_attempts FROM work_intents WHERE work_id = ?',
+            [$afterCommit->workId],
+        )[0];
+        expect($committedOutcome['state'])->toBe('completed')
+            ->and($committedOutcome['outcome_code'])->toBe('COMMITTED_BEFORE_NATIVE_ACK')
+            ->and((int) $committedOutcome['external_attempts'])->toBe(0)
+            ->and($this->connection->query(
+                'SELECT id FROM jobs WHERE queue = ?',
+                [$queueName],
+            ))->toHaveCount(1);
+
+        $this->connection->execute(
+            "UPDATE jobs SET reserved_at = CURRENT_TIMESTAMP - INTERVAL '120 seconds' WHERE queue = ?",
+            [$queueName],
+        );
+        $this->database->application()->container->get(WorkerInterface::class)->work(
+            queues: [$queueName],
+            once: true,
+            sleep: 0,
+            options: new WorkerOptions(timeout: 45, maxJobs: 1),
+        );
+        expect($this->connection->query(
+            'SELECT id FROM jobs WHERE queue = ?',
+            [$queueName],
+        ))->toBe([])
+            ->and($this->connection->query(
+                'SELECT state FROM work_intents WHERE work_id = ?',
+                [$afterCommit->workId],
+            )[0]['state'])->toBe('completed')
+            ->and($this->connection->query(
+                'SELECT outcome_code FROM work_intents WHERE work_id = ?',
+                [$afterCommit->workId],
+            )[0]['outcome_code'])->toBe('COMMITTED_BEFORE_NATIVE_ACK')
+            ->and((int) $this->connection->query(
+                'SELECT external_attempts FROM work_intents WHERE work_id = ?',
+                [$afterCommit->workId],
+            )[0]['external_attempts'])->toBe(0);
+    } finally {
+        foreach ($children as $child) {
+            if ($child[0] !== null) {
+                $killProcess($child);
+            }
+        }
+        if ($queueName !== null) {
+            $this->connection->execute('DELETE FROM jobs WHERE queue = ?', [$queueName]);
+        }
+        if ($workIds !== []) {
+            foreach ($workIds as $workId) {
+                $this->connection->execute('DELETE FROM outbox_records WHERE work_id = ?', [$workId]);
+                $this->connection->execute('DELETE FROM work_attempts WHERE work_id = ?', [$workId]);
+                $this->connection->execute('DELETE FROM work_intents WHERE work_id = ?', [$workId]);
+            }
+        }
+        foreach (glob($barrier . '/*') ?: [] as $path) {
+            unlink($path);
+        }
+        rmdir($barrier);
+    }
+});
+
 it('keeps the intent and outbox in the caller transaction until commit', function (): void {
     $now = new DateTimeImmutable('2037-03-01T00:00:00Z');
     $logicalKey = 'synthetic:rollback:' . bin2hex(random_bytes(6));
@@ -1027,4 +1248,58 @@ SQL,
         ->and($this->connection->query(
             "SELECT count(*) AS count FROM schedule_claims WHERE schedule_key = 'synthetic-catch-up' AND state = 'materialized'",
         )[0]['count'])->toBe(4);
+});
+
+it('protects mandatory reserve, suspends optional scopes, freezes scope identity, and paces bounded cohorts', function (): void {
+    $now = new DateTimeImmutable('now', new DateTimeZone('UTC'));
+    $policy = BackgroundJobsPolicy::developmentDefaults();
+    $scopes = new WorkloadScopeService($this->connection, $this->transaction, $this->work, $policy);
+    $mandatoryTargets = [[
+        'target_key' => 'synthetic:mandatory:IDX:ONE',
+        'job_type' => 'synthetic.mandatory',
+        'generation' => 1,
+    ]];
+    $optionalTargets = [];
+    for ($ordinal = 1; $ordinal <= 12; $ordinal++) {
+        $optionalTargets[] = [
+            'target_key' => sprintf('synthetic:optional:IDX:%02d', $ordinal),
+            'job_type' => 'synthetic.optional',
+            'generation' => 1,
+        ];
+    }
+
+    $scopes->register('synthetic:mandatory-scope', 'v1', 'mandatory', $mandatoryTargets, $now);
+    $scopes->register('synthetic:optional-scope', 'v1', 'optional', $optionalTargets, $now);
+
+    expect(fn () => $scopes->register(
+        'synthetic:optional-scope',
+        'v1',
+        'optional',
+        array_reverse($optionalTargets),
+        $now,
+    ))->toThrow(RuntimeException::class)
+        ->and($scopes->materializeNextCohort('synthetic:optional-scope', $now))->toBe(0)
+        ->and($scopes->materializeNextCohort('synthetic:mandatory-scope', $now))->toBe(1)
+        ->and($scopes->suspendOptional('synthetic:optional-scope', $now))->toBeTrue()
+        ->and($scopes->materializeNextCohort('synthetic:optional-scope', $now->modify('+60 seconds')))->toBe(0)
+        ->and($scopes->resumeOptional('synthetic:optional-scope', $now->modify('+60 seconds')))->toBeTrue()
+        ->and($scopes->materializeNextCohort('synthetic:optional-scope', $now->modify('+60 seconds')))->toBe(10)
+        ->and($scopes->materializeNextCohort('synthetic:optional-scope', $now->modify('+119 seconds')))->toBe(0)
+        ->and($scopes->materializeNextCohort('synthetic:optional-scope', $now->modify('+120 seconds')))->toBe(2);
+
+    $manifest = $this->connection->query(
+        'SELECT work_class, state, scope_hash, target_count, next_target_ordinal FROM workload_scope_manifests WHERE scope_key = ?',
+        ['synthetic:optional-scope'],
+    )[0];
+    expect($manifest['work_class'])->toBe('optional')
+        ->and($manifest['state'])->toBe('completed')
+        ->and((int) $manifest['target_count'])->toBe(12)
+        ->and((int) $manifest['next_target_ordinal'])->toBe(12)
+        ->and((int) $this->connection->query(
+            "SELECT count(*) AS count FROM work_intents WHERE job_type = 'synthetic.optional'",
+        )[0]['count'])->toBe(12)
+        ->and(fn () => $this->connection->execute(
+            'UPDATE workload_scope_targets SET target_key = ? WHERE scope_id = (SELECT scope_id FROM workload_scope_manifests WHERE scope_key = ?) AND target_ordinal = 0',
+            ['synthetic:mutated-target', 'synthetic:optional-scope'],
+        ))->toThrow(Throwable::class);
 });

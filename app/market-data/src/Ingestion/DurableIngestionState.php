@@ -397,6 +397,7 @@ SQL,
         DateTimeImmutable $resolvedAt,
         string $evidenceDisposition,
         string $policyVersion,
+        ?string $canonicalRevisionId = null,
     ): bool {
         if (
             $authorityRef === ''
@@ -405,6 +406,7 @@ SQL,
             || $resolutionRef === ''
             || $policyVersion === ''
             || !in_array($evidenceDisposition, ['verified_valid', 'remain_quarantined', 'discard_permitted'], true)
+            || ($evidenceDisposition !== 'verified_valid' && $canonicalRevisionId !== null)
         ) {
             throw new InvalidArgumentException('Quarantine resolution requires explicit authorized evidence.');
         }
@@ -419,6 +421,9 @@ SQL,
         )) {
             return false;
         }
+        if ($evidenceDisposition === 'verified_valid' && $canonicalRevisionId === null) {
+            return false;
+        }
 
         return $this->transaction->transaction(function () use (
             $quarantineId,
@@ -429,21 +434,94 @@ SQL,
             $resolvedAt,
             $evidenceDisposition,
             $policyVersion,
+            $canonicalRevisionId,
         ): bool {
             $rows = $this->connection->query(
-                "SELECT disposition FROM quarantine_cases WHERE quarantine_id = ? FOR UPDATE",
+                "SELECT disposition, affected_scope FROM quarantine_cases WHERE quarantine_id = ? FOR UPDATE",
                 [$quarantineId],
             );
             if ($rows === [] || in_array($rows[0]['disposition'], ['resolved', 'rejected'], true)) {
                 return false;
+            }
+            if ($evidenceDisposition === 'verified_valid') {
+                $scope = is_string($rows[0]['affected_scope'])
+                    ? json_decode($rows[0]['affected_scope'], true, flags: JSON_THROW_ON_ERROR)
+                    : $rows[0]['affected_scope'];
+                $instrumentId = is_array($scope) ? ($scope['instrument_id'] ?? null) : null;
+                $sessionDate = is_array($scope) ? ($scope['session_date'] ?? null) : null;
+                $scopeBindings = [
+                    'provider_code' => $scope['provider_code'] ?? null,
+                    'source_operation' => $scope['source_operation'] ?? null,
+                    'provider_symbol' => $scope['provider_symbol'] ?? null,
+                    'timeframe' => $scope['timeframe'] ?? null,
+                    'mapping_version' => $scope['mapping_version'] ?? null,
+                    'normalization_version' => $scope['normalization_version'] ?? null,
+                    'rights_policy_id' => $scope['rights_policy_id'] ?? null,
+                    'discovered_at' => $scope['discovered_at'] ?? null,
+                ];
+                if (!is_string($instrumentId) || $instrumentId === '' || $instrumentId === 'unresolved'
+                    || !is_string($sessionDate) || $sessionDate === ''
+                    || in_array(null, $scopeBindings, true)
+                    || in_array('', $scopeBindings, true)
+                ) {
+                    return false;
+                }
+                $validated = $this->connection->query(
+                    <<<'SQL'
+SELECT r.revision_id
+FROM candle_revisions r
+JOIN candles c ON c.candle_id = r.candle_id
+JOIN trading_sessions s ON s.session_id = c.session_id
+JOIN provenance_records p ON p.provenance_id = r.provenance_id
+JOIN rights_policies rp ON rp.rights_policy_id = p.rights_policy_id
+JOIN ingestion_scope_authority a ON a.instrument_id = c.instrument_id AND a.series_id = c.series_id
+WHERE r.revision_id = ?
+  AND r.validation_status = 'valid'
+  AND r.completion_status = 'completed'
+  AND c.instrument_id = ?
+  AND s.session_date = ?::date
+  AND c.timeframe = ?
+  AND p.provider_code = ?
+  AND p.source_operation = ?
+  AND p.source_instrument_key = ?
+  AND p.mapping_version = ?
+  AND p.normalization_version = ?
+  AND p.rights_policy_id = ?::uuid
+  AND r.created_at >= ?::timestamptz
+  AND rp.status IN ('active', 'synthetic_only')
+  AND rp.valid_from <= ?
+  AND (rp.valid_to IS NULL OR rp.valid_to > ?)
+  AND rp.allowed_purposes @> '["synthetic_test"]'::jsonb
+  AND a.held = FALSE
+FOR SHARE OF r, c, s, rp, a
+SQL,
+                    [
+                        $canonicalRevisionId,
+                        $instrumentId,
+                        $sessionDate,
+                        $scopeBindings['timeframe'],
+                        $scopeBindings['provider_code'],
+                        $scopeBindings['source_operation'],
+                        $scopeBindings['provider_symbol'],
+                        $scopeBindings['mapping_version'],
+                        $scopeBindings['normalization_version'],
+                        $scopeBindings['rights_policy_id'],
+                        $scopeBindings['discovered_at'],
+                        self::timestamp($resolvedAt),
+                        self::timestamp($resolvedAt),
+                    ],
+                );
+                if ($validated === []) {
+                    return false;
+                }
             }
 
             $this->connection->execute(
                 <<<'SQL'
 INSERT INTO quarantine_resolution_evidence (
     resolution_id, quarantine_id, authority_ref, evidence_ref, actor_ref,
-    disposition, policy_version, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    disposition, policy_version, canonical_revision_id, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (quarantine_id, evidence_ref) DO NOTHING
 SQL,
                 [
@@ -454,6 +532,7 @@ SQL,
                     $actorRef,
                     $evidenceDisposition,
                     $policyVersion,
+                    $canonicalRevisionId,
                     self::timestamp($resolvedAt),
                 ],
             );

@@ -11,6 +11,7 @@ use App\MarketData\Ingestion\ReadinessOutcome;
 use App\MarketData\Ingestion\SyntheticFixtureCorrectionHoldReleaseAuthorizer;
 use App\MarketData\Ingestion\ScopeCompleteness;
 use App\MarketData\Ingestion\SyntheticCandleEvidence;
+use App\MarketData\Ingestion\SyntheticFixtureQuarantineResolutionAuthorizer;
 use App\MarketData\Quality\QualityOutcome;
 use App\MarketData\Persistence\CandleRepository;
 use App\ProviderGateway\Adapter\EquticksAdapter;
@@ -957,6 +958,119 @@ it('quarantines invalid OHLC without persisting a canonical revision', function 
         ->and($result->reasonCodes)->toContain('INVALID_OHLC')
         ->and($result->persistedCount)->toBe(0)
         ->and((int) $this->connection->query('SELECT count(*) AS count FROM candle_revisions')[0]['count'])->toBe(0);
+});
+
+it('requires authorized quarantine revalidation through normal ingestion and current scope rights before resolution', function (): void {
+    $service = $this->database->application()->container->get(CandleIngestionService::class);
+    $authorizedAt = new DateTimeImmutable('now', new DateTimeZone('UTC'));
+    $evidence = evidenceFor($this->dates, ['assessedAt' => $authorizedAt->format(DATE_ATOM)]);
+    $invalid = $service->ingest(
+        syntheticResponse(21, ['high' => '9']),
+        $evidence,
+    );
+    $work = (new WorkIntentService(
+        $this->connection,
+        $this->database->transaction(),
+    ))->enqueue(new WorkIntentRequest(
+        logicalKey: 'synthetic:quarantine-revalidation:' . bin2hex(random_bytes(6)),
+        jobType: 'synthetic.ingestion',
+        targetId: 'IDX:TEST01',
+        generation: 1,
+        schemaVersion: 1,
+        availableAt: new DateTimeImmutable('2037-03-22T00:00:00Z'),
+        deadlineAt: new DateTimeImmutable('2037-03-22T00:05:00Z'),
+    ));
+    $ingestionState = new DurableIngestionState($this->connection, $this->database->transaction());
+    $ingestionState->record(
+        checkpointKey: 'synthetic:IDX:TEST01:revalidation',
+        workId: $work->workId,
+        observations: [$invalid->observations[0]],
+        providerCode: 'SYNTHETIC_FIXTURE',
+        endpoint: 'candles',
+        runId: 'synthetic-quarantine-run',
+        mappingVersion: 'synthetic-map-v1',
+        policyVersion: 'synthetic-revalidation-policy-v1',
+        actorRef: 'synthetic-ingestion-worker',
+        discoveredAt: $authorizedAt,
+    );
+    $quarantineId = $this->connection->query(
+        'SELECT quarantine_id FROM quarantine_cases WHERE policy_version = ?',
+        ['synthetic-revalidation-policy-v1'],
+    )[0]['quarantine_id'];
+    $quarantineState = new DurableIngestionState(
+        $this->connection,
+        $this->database->transaction(),
+        quarantineResolutionAuthorizer: new SyntheticFixtureQuarantineResolutionAuthorizer([[
+            'quarantine_id' => $quarantineId,
+            'authority_ref' => 'synthetic-independent-reviewer',
+            'evidence_ref' => 'synthetic-fixture:quarantine-revalidation-evidence',
+            'actor_ref' => 'synthetic-review-actor',
+            'resolution_ref' => 'synthetic-quarantine-resolution',
+            'disposition' => 'verified_valid',
+            'policy_version' => 'synthetic-revalidation-policy-v1',
+        ]]),
+    );
+
+    expect($invalid->disposition)->toBe(IngestionDisposition::QUARANTINE)
+        ->and($invalid->persistedCount)->toBe(0)
+        ->and($this->connection->query('SELECT revision_id FROM candle_revisions'))->toBe([])
+        ->and($quarantineState->resolveQuarantine(
+            $quarantineId,
+            'synthetic-independent-reviewer',
+            'synthetic-fixture:quarantine-revalidation-evidence',
+            'synthetic-review-actor',
+            'synthetic-quarantine-resolution',
+            $authorizedAt,
+            'verified_valid',
+            'synthetic-revalidation-policy-v1',
+        ))->toBeFalse()
+        ->and($this->connection->query(
+            'SELECT disposition FROM quarantine_cases WHERE quarantine_id = ?',
+            [$quarantineId],
+        )[0]['disposition'])->toBe('open');
+
+    $revalidated = $service->ingest(syntheticResponse(21), $evidence);
+    $canonicalRevisionId = $revalidated->observations[0]['revision_id'];
+    $scopeCheck = $this->connection->query(
+        <<<'SQL'
+SELECT r.validation_status, r.completion_status, c.instrument_id, s.session_date,
+       rp.status AS rights_status, rp.valid_from, rp.valid_to, rp.allowed_purposes, a.held
+FROM candle_revisions r
+JOIN candles c ON c.candle_id = r.candle_id
+JOIN trading_sessions s ON s.session_id = c.session_id
+JOIN provenance_records p ON p.provenance_id = r.provenance_id
+JOIN rights_policies rp ON rp.rights_policy_id = p.rights_policy_id
+JOIN ingestion_scope_authority a ON a.instrument_id = c.instrument_id AND a.series_id = c.series_id
+WHERE r.revision_id = ?
+SQL,
+        [$canonicalRevisionId],
+    );
+    expect($revalidated->disposition)->toBe(IngestionDisposition::ACCEPT)
+        ->and($revalidated->persistedCount)->toBe(21)
+        ->and($canonicalRevisionId)->not->toBeNull()
+        ->and($scopeCheck)->toHaveCount(1)
+        ->and($quarantineState->resolveQuarantine(
+            $quarantineId,
+            'synthetic-independent-reviewer',
+            'synthetic-fixture:quarantine-revalidation-evidence',
+            'synthetic-review-actor',
+            'synthetic-quarantine-resolution',
+            $authorizedAt,
+            'verified_valid',
+            'synthetic-revalidation-policy-v1',
+            $canonicalRevisionId,
+        ))->toBeTrue();
+
+    $resolution = $this->connection->query(
+        'SELECT disposition, canonical_revision_id FROM quarantine_resolution_evidence WHERE quarantine_id = ?',
+        [$quarantineId],
+    )[0];
+    expect($resolution['disposition'])->toBe('verified_valid')
+        ->and($resolution['canonical_revision_id'])->toBe($canonicalRevisionId)
+        ->and($this->connection->query(
+            'SELECT disposition FROM quarantine_cases WHERE quarantine_id = ?',
+            [$quarantineId],
+        )[0]['disposition'])->toBe('resolved');
 });
 
 it('quarantines unknown units and labels stale data without asserting readiness', function (): void {

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+cd /app
+php /app/bin/require-pcntl.php
+exec php /app/vendor/bin/marko queue:work "$@"

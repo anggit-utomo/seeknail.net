@@ -1296,6 +1296,63 @@ it('rejects arbitrary, mismatched, stale, or unauthorized uncertain-charge resol
         )[0]['total'])->toBe(4);
 });
 
+it('keeps restored accounting storage blocked until exact independent synthetic recovery evidence reconciles ambiguity', function (): void {
+    $intent = quotaIntent('b3000000-0000-4000-8000-000000000047');
+    $this->quota->admit($intent);
+    $this->quota->authorizeDispatch($intent->attemptId);
+    $this->quota->reconcile(
+        $intent->attemptId,
+        null,
+        \App\ProviderGateway\Quota\QuotaHeaderParser::parse([]),
+        \App\ProviderGateway\Exception\ProviderErrorKind::TIMEOUT,
+        'provider_exception',
+    );
+    $candidateWindowIds = array_column($this->connection->query(
+        "SELECT window_id FROM quota_reservations WHERE attempt_id = ? AND state = 'potential' ORDER BY window_id",
+        [$intent->attemptId],
+    ), 'window_id');
+    $evidenceReference = 'synthetic-fixture:12345678-1234-4123-8123-123456789049';
+    $evidence = new QuotaResolutionEvidence(
+        QUOTA_TEST_ACCOUNT,
+        $intent->attemptId,
+        QuotaResolutionDisposition::PROVEN_NO_CHARGE,
+        $candidateWindowIds,
+        [],
+        $evidenceReference,
+        $this->clock->now(),
+    );
+
+    $storageOnlyResolution = $this->quota->resolveUncertain($evidence);
+    $stillUncertain = $this->connection->query(
+        'SELECT state FROM quota_attempts WHERE attempt_id = ?',
+        [$intent->attemptId],
+    )[0]['state'];
+    $potentialBeforeAuthority = (int) $this->connection->query(
+        'SELECT sum(potential_units) AS total FROM quota_windows WHERE window_id IN (SELECT window_id FROM quota_reservations WHERE attempt_id = ?)',
+        [$intent->attemptId],
+    )[0]['total'];
+    $replayBeforeAuthority = $this->quota->authorizeDispatch($intent->attemptId);
+
+    $authorized = quotaServiceWithResolutionEvidence($this, [$evidenceReference]);
+    $independentResolution = $authorized->resolveUncertain($evidence);
+    $resolvedAttempt = $this->connection->query(
+        'SELECT state, resolution_evidence_ref FROM quota_attempts WHERE attempt_id = ?',
+        [$intent->attemptId],
+    )[0];
+
+    expect($storageOnlyResolution)->toBeFalse()
+        ->and($stillUncertain)->toBe('uncertain')
+        ->and($potentialBeforeAuthority)->toBe(4)
+        ->and($replayBeforeAuthority->dispatchToken)->toBeNull()
+        ->and($independentResolution)->toBeTrue()
+        ->and($resolvedAttempt['state'])->toBe('released')
+        ->and($resolvedAttempt['resolution_evidence_ref'])->toBe($evidenceReference)
+        ->and((int) $this->connection->query(
+            'SELECT sum(potential_units) AS total FROM quota_windows WHERE window_id IN (SELECT window_id FROM quota_reservations WHERE attempt_id = ?)',
+            [$intent->attemptId],
+        )[0]['total'])->toBe(0);
+});
+
 it('fences dispatch authorization and reconciles a synthetic 429 without retrying', function (): void {
     $transport = new MockTransport([
         new TransportResponse(429, ['Retry-After' => '7'], 'synthetic rate limited'),

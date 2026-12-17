@@ -198,8 +198,13 @@ CREATE TABLE quarantine_resolution_evidence (
     actor_ref TEXT NOT NULL,
     disposition TEXT NOT NULL CHECK (disposition IN ('verified_valid', 'remain_quarantined', 'discard_permitted')),
     policy_version TEXT NOT NULL,
+    canonical_revision_id UUID REFERENCES candle_revisions(revision_id) ON DELETE RESTRICT,
     created_at TIMESTAMPTZ NOT NULL,
-    UNIQUE (quarantine_id, evidence_ref)
+    UNIQUE (quarantine_id, evidence_ref),
+    CHECK (
+        (disposition = 'verified_valid' AND canonical_revision_id IS NOT NULL)
+        OR (disposition <> 'verified_valid' AND canonical_revision_id IS NULL)
+    )
 )
 SQL,
             <<<'SQL'
@@ -221,6 +226,63 @@ CREATE TABLE work_holds (
 )
 SQL,
             'CREATE INDEX work_holds_active_scope_idx ON work_holds (scope_key, generation) WHERE state = \'active\'',
+            <<<'SQL'
+CREATE TABLE workload_scope_manifests (
+    scope_id UUID PRIMARY KEY,
+    scope_key TEXT NOT NULL UNIQUE,
+    scope_version TEXT NOT NULL,
+    work_class TEXT NOT NULL CHECK (work_class IN ('mandatory', 'optional')),
+    state TEXT NOT NULL CHECK (state IN ('active', 'suspended', 'completed')),
+    scope_hash TEXT NOT NULL,
+    target_count INTEGER NOT NULL CHECK (target_count > 0),
+    next_target_ordinal INTEGER NOT NULL DEFAULT 0 CHECK (next_target_ordinal >= 0),
+    next_cohort_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL,
+    CHECK (next_target_ordinal <= target_count),
+    CHECK (state <> 'completed' OR next_target_ordinal = target_count),
+    CHECK (work_class <> 'mandatory' OR state <> 'suspended')
+)
+SQL,
+            <<<'SQL'
+CREATE FUNCTION protect_workload_scope_identity() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.scope_key <> OLD.scope_key
+        OR NEW.scope_version <> OLD.scope_version
+        OR NEW.work_class <> OLD.work_class
+        OR NEW.scope_hash <> OLD.scope_hash
+        OR NEW.target_count <> OLD.target_count
+    THEN
+        RAISE EXCEPTION 'frozen workload scope identity is immutable'
+            USING ERRCODE = '55000';
+    END IF;
+
+    RETURN NEW;
+END;
+$$
+SQL,
+            <<<'SQL'
+CREATE TRIGGER workload_scope_identity_immutable
+BEFORE UPDATE ON workload_scope_manifests
+FOR EACH ROW EXECUTE FUNCTION protect_workload_scope_identity()
+SQL,
+            <<<'SQL'
+CREATE TABLE workload_scope_targets (
+    scope_id UUID NOT NULL REFERENCES workload_scope_manifests(scope_id) ON DELETE RESTRICT,
+    target_ordinal INTEGER NOT NULL CHECK (target_ordinal >= 0),
+    target_key TEXT NOT NULL,
+    job_type TEXT NOT NULL,
+    target_generation BIGINT NOT NULL CHECK (target_generation > 0),
+    PRIMARY KEY (scope_id, target_ordinal),
+    UNIQUE (scope_id, target_key)
+)
+SQL,
+            <<<'SQL'
+CREATE TRIGGER workload_scope_targets_immutable
+BEFORE UPDATE OR DELETE ON workload_scope_targets
+FOR EACH ROW EXECUTE FUNCTION reject_immutable_mutation()
+SQL,
         ] as $statement) {
             $connection->execute($statement);
         }
@@ -229,6 +291,9 @@ SQL,
     public function down(ConnectionInterface $connection): void
     {
         foreach ([
+            'DROP TABLE workload_scope_targets',
+            'DROP TABLE workload_scope_manifests',
+            'DROP FUNCTION protect_workload_scope_identity()',
             'DROP TABLE work_holds',
             'DROP TABLE quarantine_resolution_evidence',
             'DROP TABLE quarantine_cases',

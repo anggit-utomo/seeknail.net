@@ -23,4 +23,6 @@ return [
     'provider_maximum_retry_delay_seconds' => Env::int('BACKGROUND_JOBS_RETRY_MAX_SECONDS', 60, min: 60),
     'provider_timeout_seconds' => Env::int('BACKGROUND_JOBS_PROVIDER_TIMEOUT_SECONDS', 15, min: 15, max: 15),
     'logical_deadline_seconds' => Env::int('BACKGROUND_JOBS_DEADLINE_SECONDS', 300, min: 300),
+    'cohort_pacing_seconds' => Env::int('BACKGROUND_JOBS_COHORT_PACING_SECONDS', 60, min: 1, max: 3600),
+    'protected_mandatory_reserve' => Env::int('BACKGROUND_JOBS_MANDATORY_RESERVE', 1, min: 1, max: 10),
 ];

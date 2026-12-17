@@ -11,6 +11,11 @@ RUN apt-get update \
     && apt-get autoremove --yes \
     && rm -rf /var/lib/apt/lists/*
 
+# PCNTL is built from the PHP source already bundled in the pinned CLI base image.
+# Marko queue:work requires signal handlers and alarms for graceful stop and job timeouts.
+RUN docker-php-ext-install pcntl \
+    && php -r 'foreach (["pcntl_async_signals", "pcntl_signal", "pcntl_alarm"] as $function) { if (!function_exists($function)) { fwrite(STDERR, "Missing required PCNTL function: {$function}\n"); exit(1); } }'
+
 COPY .runtime/rr /usr/local/bin/rr
 RUN chmod 0755 /usr/local/bin/rr
 
