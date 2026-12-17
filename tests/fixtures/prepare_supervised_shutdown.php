@@ -18,6 +18,7 @@ use Marko\Queue\QueueInterface;
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
 [$script, $evidenceDirectory] = $argv;
+$pipelineOnly = in_array('--pipeline-only', $argv, true);
 
 try {
     $application = Application::boot(dirname(__DIR__, 2));
@@ -187,29 +188,31 @@ SQL,
         providerTimeoutSeconds: 15,
         logicalDeadlineSeconds: 300,
     );
-    $work = new WorkIntentService($connection, $transaction, $policy);
     $workIds = [];
-    foreach (['first', 'second'] as $suffix) {
-        $workIds[] = $work->enqueue(new WorkIntentRequest(
-            logicalKey: 'synthetic:supervised-shutdown:' . $suffix,
-            jobType: SyntheticCandleIngestionWorkHandler::JOB_TYPE,
-            targetId: 'IDX:TEST01',
-            generation: 1,
-            schemaVersion: 1,
-            availableAt: $now,
-            deadlineAt: $now->modify('+300 seconds'),
-        ))->workId;
-    }
+    if (!$pipelineOnly) {
+        $work = new WorkIntentService($connection, $transaction, $policy);
+        foreach (['first', 'second'] as $suffix) {
+            $workIds[] = $work->enqueue(new WorkIntentRequest(
+                logicalKey: 'synthetic:supervised-shutdown:' . $suffix,
+                jobType: SyntheticCandleIngestionWorkHandler::JOB_TYPE,
+                targetId: 'IDX:TEST01',
+                generation: 1,
+                schemaVersion: 1,
+                availableAt: $now,
+                deadlineAt: $now->modify('+300 seconds'),
+            ))->workId;
+        }
 
-    $relay = new OutboxRelay(
-        $connection,
-        $transaction,
-        $container->get(QueueInterface::class),
-        $container->get(\Psr\Clock\ClockInterface::class),
-        $policy,
-    );
-    if ($relay->relayDue(limit: 2) !== 2) {
-        throw new RuntimeException('Fixture failed to relay both durable synthetic work items.');
+        $relay = new OutboxRelay(
+            $connection,
+            $transaction,
+            $container->get(QueueInterface::class),
+            $container->get(\Psr\Clock\ClockInterface::class),
+            $policy,
+        );
+        if ($relay->relayDue(limit: 2) !== 2) {
+            throw new RuntimeException('Fixture failed to relay both durable synthetic work items.');
+        }
     }
 
     file_put_contents(
@@ -220,7 +223,9 @@ SQL,
         ], JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT),
         LOCK_EX,
     );
-    fwrite(STDOUT, "SEEDED_WORK_ITEMS=2\nOUTBOX_RELAYED=2\n");
+    fwrite(STDOUT, $pipelineOnly
+        ? "SEEDED_AUTHORITY=1\nSEEDED_WORK_ITEMS=0\n"
+        : "SEEDED_WORK_ITEMS=2\nOUTBOX_RELAYED=2\n");
 } catch (Throwable $exception) {
     fwrite(STDERR, $exception::class . ': ' . $exception->getMessage() . "\n");
     exit(1);

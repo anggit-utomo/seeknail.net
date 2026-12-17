@@ -46,6 +46,64 @@ final readonly class CandleIngestionService
     ) {
     }
 
+    /**
+     * Revalidate the synthetic scope before its quota reservation is allowed to
+     * reach provider I/O. Ingestion repeats these checks after the response so
+     * authority changes during dispatch cannot authorize a canonical write.
+     */
+    public function isSyntheticExecutionAuthorized(SyntheticCandleEvidence $evidence): bool
+    {
+        try {
+            $this->assertSyntheticRights($evidence);
+        } catch (InvalidArgumentException) {
+            return false;
+        }
+
+        if (
+            $evidence->expectedSessionDates === []
+            || in_array($this->assessFreshness($evidence), [
+                FreshnessOutcome::UNKNOWN,
+                FreshnessOutcome::STALE,
+            ], true)
+        ) {
+            return false;
+        }
+
+        $instrumentId = null;
+        foreach ($evidence->expectedSessionDates as $sessionDate) {
+            $resolution = $this->resolveSession($sessionDate, $evidence);
+            if ($resolution['state'] !== 'eligible') {
+                return false;
+            }
+            $instrumentId = $resolution['data']['instrument']['instrument_id'];
+        }
+
+        if ($instrumentId === null) {
+            return false;
+        }
+
+        $seriesMatches = $this->series->findCompatible(
+            $instrumentId,
+            self::SYNTHETIC_PROVIDER,
+            $evidence->currency ?? 'unknown',
+            $evidence->volumeUnit ?? 'unknown',
+            $evidence->priceAdjustmentBasis ?? 'unknown',
+            $evidence->volumeAdjustmentBasis ?? 'unknown',
+            $evidence->adjustmentMethod,
+            $evidence->adjustmentVersion,
+            $evidence->sessionBasis,
+            $evidence->normalizationVersion,
+        );
+        if (count($seriesMatches) !== 1) {
+            return false;
+        }
+
+        return $this->isVerifiedSyntheticProvenance(
+            $this->provenance->find($seriesMatches[0]['provenance_id']),
+            $evidence,
+        );
+    }
+
     public function ingest(
         CandlesResponse $response,
         SyntheticCandleEvidence $evidence,

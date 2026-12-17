@@ -236,6 +236,133 @@ it('ingests a complete synthetic daily scope and replays idempotently without pr
     }
 });
 
+it('authorizes the current synthetic registry scope before quota-controlled execution', function (): void {
+    $service = $this->database->application()->container->get(CandleIngestionService::class);
+
+    expect($service->isSyntheticExecutionAuthorized(evidenceFor($this->dates)))->toBeTrue()
+        ->and($service->isSyntheticExecutionAuthorized(evidenceFor(
+            $this->dates,
+            ['providerSymbol' => 'IDX:UNKNOWN01'],
+        )))->toBeFalse()
+        ->and($service->isSyntheticExecutionAuthorized(evidenceFor(
+            $this->dates,
+            ['calendarVersion' => 'unknown-calendar'],
+        )))->toBeFalse()
+        ->and($service->isSyntheticExecutionAuthorized(evidenceFor(
+            $this->dates,
+            ['assessedAt' => '2037-03-24T00:00:00Z'],
+        )))->toBeFalse();
+
+    $this->connection->execute(
+        "UPDATE rights_policies SET valid_to = '2037-03-20T00:00:00Z' WHERE rights_policy_id = ?",
+        [INGESTION_IDS['rights']],
+    );
+    expect($service->isSyntheticExecutionAuthorized(evidenceFor($this->dates)))->toBeFalse();
+});
+
+it('keeps stale synthetic observations unavailable even when their canonical values remain valid', function (): void {
+    $result = $this->database->application()->container
+        ->get(CandleIngestionService::class)
+        ->ingest(
+            syntheticResponse(count($this->dates)),
+            evidenceFor($this->dates, ['assessedAt' => '2037-03-24T00:00:00Z']),
+        );
+
+    expect($result->freshness)->toBe(FreshnessOutcome::STALE)
+        ->and($result->readiness)->toBe(ReadinessOutcome::UNAVAILABLE)
+        ->and($result->persistedCount)->toBe(21);
+});
+
+it('fails a durable work item before creating provider attempts when current identity authority is unknown', function (): void {
+    $now = new DateTimeImmutable('2037-03-21T12:00:00Z');
+    $policy = BackgroundJobsPolicy::developmentDefaults();
+    $transaction = $this->database->transaction();
+    $work = new WorkIntentService($this->connection, $transaction, $policy);
+    $quota = new QuotaAdmissionService(
+        $this->connection,
+        $transaction,
+        new FrozenQuotaClock($now),
+    );
+    $quota->configure(new QuotaConfiguration(
+        'a1000000-0000-4000-8000-000000000099',
+        'SYNTHETIC_FIXTURE',
+        'synthetic-preflight-account',
+        'a2000000-0000-4000-8000-000000000099',
+        'synthetic-preflight-v1',
+        $now,
+        'known',
+        50,
+        50,
+        0,
+        'known',
+        200,
+        200,
+        0,
+        new DateTimeImmutable('2037-03-01T00:00:00Z'),
+        new DateTimeImmutable('2037-04-01T00:00:00Z'),
+        'known',
+        30,
+        60,
+        'sliding',
+        ['candles' => 2],
+    ));
+    $unauthorizedTarget = 'IDX:UNKNOWN01';
+    $evidence = evidenceFor($this->dates, ['providerSymbol' => $unauthorizedTarget]);
+    $definition = new SyntheticIngestionWorkDefinition(
+        accountId: 'a1000000-0000-4000-8000-000000000099',
+        providerSymbol: $unauthorizedTarget,
+        count: 21,
+        providerResponse: new TransportResponse(200, [], '{"candles":[]}'),
+        evidence: $evidence,
+        runId: 'synthetic-unauthorized-run',
+        actorRef: 'synthetic-unauthorized-test',
+        policyVersion: 'synthetic-preflight-v1',
+    );
+    $record = $work->enqueue(new WorkIntentRequest(
+        logicalKey: 'synthetic:unauthorized:' . bin2hex(random_bytes(6)),
+        jobType: SyntheticCandleIngestionWorkHandler::JOB_TYPE,
+        targetId: $unauthorizedTarget,
+        generation: 1,
+        schemaVersion: 1,
+        availableAt: $now,
+        deadlineAt: $now->modify('+300 seconds'),
+    ));
+    $container = $this->database->application()->container;
+    $handler = new SyntheticCandleIngestionWorkHandler(
+        $work,
+        $quota,
+        $container->get(CandleIngestionService::class),
+        new DurableIngestionState($this->connection, $transaction),
+        new RegisteredSyntheticIngestionWorkCatalog([$unauthorizedTarget => $definition]),
+        new FakeClock($now),
+        $transaction,
+    );
+    $consumer = new WorkIntentConsumer(
+        $this->connection,
+        $work,
+        $handler,
+        new FakeClock($now),
+        $policy,
+        $container->get(QueueConfig::class),
+    );
+
+    $consumer->consume($record->workId, 1);
+
+    expect($this->connection->query(
+        'SELECT state, outcome_code FROM work_intents WHERE work_id = ?',
+        [$record->workId],
+    )[0])->toMatchArray([
+        'state' => 'failed',
+        'outcome_code' => 'SYNTHETIC_SCOPE_NOT_AUTHORIZED',
+    ])
+        ->and((int) $this->connection->query(
+            'SELECT count(*) AS count FROM work_attempts WHERE work_id = ?',
+            [$record->workId],
+        )[0]['count'])->toBe(0)
+        ->and((int) $this->connection->query('SELECT count(*) AS count FROM quota_attempts')[0]['count'])->toBe(0)
+        ->and((int) $this->connection->query('SELECT count(*) AS count FROM candle_revisions')[0]['count'])->toBe(0);
+});
+
 it('integrates quota-controlled synthetic provider dispatch with candle ingestion without promoting provider completeness', function (): void {
     $clock = new FrozenQuotaClock(new DateTimeImmutable('2037-03-22T12:00:00Z'));
     $quota = new QuotaAdmissionService(

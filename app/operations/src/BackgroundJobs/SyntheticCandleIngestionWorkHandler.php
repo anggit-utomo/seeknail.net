@@ -63,6 +63,9 @@ final readonly class SyntheticCandleIngestionWorkHandler implements WorkIntentHa
         if ($definition->providerSymbol !== $intent['target_id']) {
             return WorkExecutionResult::failed('SYNTHETIC_TARGET_IDENTITY_MISMATCH');
         }
+        if (!$this->ingestion->isSyntheticExecutionAuthorized($definition->evidence)) {
+            return WorkExecutionResult::failed('SYNTHETIC_SCOPE_NOT_AUTHORIZED');
+        }
 
         $now = $this->clock->now();
         $deadline = $intent['deadline_at'];
@@ -115,8 +118,16 @@ final readonly class SyntheticCandleIngestionWorkHandler implements WorkIntentHa
                 $definition->count,
                 $definition->evidence->priceAdjustmentBasis,
                 $definition->evidence->sessionBasis,
-                function () use ($claim, $externalAttempt, &$workAttemptDispatched): bool {
-                    if (!$this->work->renew($claim, $this->clock->now())) {
+                function () use (
+                    $claim,
+                    $definition,
+                    $externalAttempt,
+                    &$workAttemptDispatched,
+                ): bool {
+                    if (
+                        !$this->work->renew($claim, $this->clock->now())
+                        || !$this->ingestion->isSyntheticExecutionAuthorized($definition->evidence)
+                    ) {
                         return false;
                     }
                     $workAttemptDispatched = $this->work->markExternalAttemptDispatched(
