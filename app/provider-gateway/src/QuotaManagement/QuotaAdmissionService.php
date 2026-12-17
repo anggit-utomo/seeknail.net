@@ -228,19 +228,33 @@ SQL,
         }
     }
 
-    public function releaseUndispatched(string $attemptId, string $evidenceRef): bool
+    public function releaseUndispatched(
+        string $attemptId,
+        string $evidenceRef,
+        ?string $dispatchToken = null,
+    ): bool
     {
         if (trim($evidenceRef) === '') {
             throw new InvalidArgumentException('A known pre-dispatch cancellation requires an evidence reference.');
         }
 
-        return $this->transaction->transaction(function () use ($attemptId, $evidenceRef): bool {
+        return $this->transaction->transaction(function () use ($attemptId, $evidenceRef, $dispatchToken): bool {
             $attempt = $this->lockAttemptAndAccount($attemptId);
-            if ($attempt === null || $attempt['state'] !== 'reserved') {
+            if ($attempt === null) {
                 return false;
             }
-            $reservationState = 'reserved';
-            $counterColumn = 'reserved_units';
+            $reservationState = match ($attempt['state']) {
+                'reserved' => 'reserved',
+                'dispatch_authorized' => 'potential',
+                default => null,
+            };
+            if ($reservationState === null
+                || ($attempt['state'] === 'dispatch_authorized'
+                    && ($dispatchToken === null || !hash_equals((string) $attempt['dispatch_token'], $dispatchToken)))
+            ) {
+                return false;
+            }
+            $counterColumn = $reservationState === 'reserved' ? 'reserved_units' : 'potential_units';
             $reservations = $this->connection->query(
                 'SELECT window_id, amount FROM quota_reservations WHERE attempt_id = ? AND state = ? ORDER BY window_id',
                 [$attemptId, $reservationState],
@@ -260,8 +274,14 @@ SQL,
                 [self::instant($this->clock->now()), $attemptId],
             );
             $this->connection->execute(
-                "UPDATE quota_attempts SET state = 'released', outcome_code = 'PROVEN_NOT_DISPATCHED', resolution_evidence_ref = ?, updated_at = ?, completed_at = ? WHERE attempt_id = ?",
-                [$evidenceRef, self::instant($this->clock->now()), self::instant($this->clock->now()), $attemptId],
+                "UPDATE quota_attempts SET state = 'released', outcome_code = 'PROVEN_NOT_DISPATCHED', resolution_evidence_ref = ?, updated_at = ?, completed_at = ? WHERE attempt_id = ? AND state = ?",
+                [
+                    $evidenceRef,
+                    self::instant($this->clock->now()),
+                    self::instant($this->clock->now()),
+                    $attemptId,
+                    $attempt['state'],
+                ],
             );
 
             return true;
@@ -734,7 +754,10 @@ FROM quota_attempts
 WHERE account_id = ?
   AND logical_job_id = ?
   AND attempt_id <> ?
-  AND state IN ('reserved', 'dispatch_authorized', 'uncertain')
+  AND (
+      state IN ('reserved', 'dispatch_authorized')
+      OR (state = 'uncertain' AND response_status IS NULL)
+  )
 ORDER BY created_at, attempt_id
 LIMIT 1
 SQL,

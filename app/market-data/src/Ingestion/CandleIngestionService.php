@@ -40,6 +40,7 @@ final readonly class CandleIngestionService
         private ProvenanceRepository $provenance,
         private ObservationSeriesRepository $series,
         private CandleRepository $candles,
+        private IngestionScopeAuthority $scopeAuthority,
         private TransactionInterface $transaction,
         private CandleQualityValidator $quality,
     ) {
@@ -48,6 +49,7 @@ final readonly class CandleIngestionService
     public function ingest(
         CandlesResponse $response,
         SyntheticCandleEvidence $evidence,
+        int $expectedScopeGeneration = 1,
     ): CandleIngestionResult {
         $this->assertSyntheticRights($evidence);
         $expected = array_fill_keys($evidence->expectedSessionDates, true);
@@ -99,6 +101,7 @@ final readonly class CandleIngestionService
         $acceptedCount = 0;
         $persistedCount = 0;
         $lastValidSessionDate = null;
+        $correctionScopes = [];
         $firstByDate = [];
         $conflictingDates = [];
         $uniqueEntries = [];
@@ -305,7 +308,15 @@ final readonly class CandleIngestionService
                 $normalized,
                 $observedAt,
                 $evidence,
+                $expectedScopeGeneration,
             );
+            if ($persist['correction']) {
+                $correctionScopes[] = [
+                    'session_date' => $sessionDate,
+                    'instrument_id' => $session['instrument']['instrument_id'],
+                    'series_id' => $series['series_id'],
+                ];
+            }
 
             if ($persist['disposition'] === IngestionDisposition::QUARANTINE) {
                 $globalReasons[] = 'REVISION_CONFLICT';
@@ -403,6 +414,7 @@ final readonly class CandleIngestionService
             $observations,
             $lastValidSessionDate,
             $freshnessLimitations,
+            $correctionScopes,
         );
     }
 
@@ -593,7 +605,7 @@ final readonly class CandleIngestionService
      * @param array<string, mixed> $session
      * @param array<string, mixed> $series
      * @param array{open: string, high: string, low: string, close: string, volume: string} $values
-     * @return array{disposition: IngestionDisposition, revision_id: ?string, persisted: bool, reason_codes: list<string>}
+     * @return array{disposition: IngestionDisposition, revision_id: ?string, persisted: bool, correction: bool, reason_codes: list<string>}
      */
     private function persistObservation(
         array $session,
@@ -601,6 +613,7 @@ final readonly class CandleIngestionService
         array $values,
         string $observedAt,
         SyntheticCandleEvidence $evidence,
+        int $expectedScopeGeneration,
     ): array {
         $instrumentId = $session['instrument']['instrument_id'];
         $sessionId = $session['session']['session_id'];
@@ -639,7 +652,9 @@ final readonly class CandleIngestionService
             $revisionId,
             $session,
             $evidence,
+            $expectedScopeGeneration,
         ): array {
+            $this->scopeAuthority->assertWritable($instrumentId, $seriesId, $expectedScopeGeneration);
             $resolvedCandleId = $this->candles->findOrCreateCandleId(
                 $candleId,
                 $instrumentId,
@@ -654,6 +669,7 @@ final readonly class CandleIngestionService
                     'disposition' => IngestionDisposition::ACCEPT,
                     'revision_id' => $head['revision_id'],
                     'persisted' => false,
+                    'correction' => false,
                     'reason_codes' => [],
                 ];
             }
@@ -663,6 +679,7 @@ final readonly class CandleIngestionService
                     'disposition' => IngestionDisposition::QUARANTINE,
                     'revision_id' => $head['revision_id'],
                     'persisted' => false,
+                    'correction' => false,
                     'reason_codes' => ['REVISION_CONFLICT'],
                 ];
             }
@@ -714,6 +731,7 @@ final readonly class CandleIngestionService
                 'disposition' => IngestionDisposition::ACCEPT,
                 'revision_id' => $revisionId,
                 'persisted' => true,
+                'correction' => $head !== null,
                 'reason_codes' => [],
             ];
         });

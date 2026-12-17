@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\ProviderGateway\QuotaManagement;
 
 use App\ProviderGateway\Exception\ProviderErrorKind;
+use DateTimeImmutable;
 
 final readonly class QuotaDispatchOutcome
 {
@@ -15,6 +16,7 @@ final readonly class QuotaDispatchOutcome
         public ?object $response = null,
         public ?ProviderErrorKind $providerError = null,
         public ?int $retryAfterSeconds = null,
+        public ?DateTimeImmutable $availableAt = null,
     ) {
     }
 }

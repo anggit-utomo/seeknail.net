@@ -49,6 +49,7 @@ final readonly class QuotaControlledProvider
         ?int $count = null,
         ?string $adjustment = null,
         ?string $session = null,
+        ?callable $beforeProviderIo = null,
     ): QuotaDispatchOutcome {
         return $this->dispatch(
             'candles',
@@ -60,6 +61,7 @@ final readonly class QuotaControlledProvider
                 $adjustment,
                 $session,
             ),
+            $beforeProviderIo,
         );
     }
 
@@ -75,11 +77,13 @@ final readonly class QuotaControlledProvider
 
     /**
      * @param callable(): object $operation
+     * @param null|callable(): bool $beforeProviderIo
      */
     private function dispatch(
         string $expectedOperation,
         QuotaAttemptIntent $intent,
         callable $operation,
+        ?callable $beforeProviderIo = null,
     ): QuotaDispatchOutcome
     {
         if ($intent->operation !== $expectedOperation) {
@@ -96,6 +100,7 @@ final readonly class QuotaControlledProvider
                 self::dispatchDisposition($admission->disposition),
                 $intent->attemptId,
                 $admission->reasonCode,
+                availableAt: $admission->retryAt,
             );
         }
 
@@ -107,10 +112,26 @@ final readonly class QuotaControlledProvider
                 self::dispatchDisposition($authorization->disposition),
                 $intent->attemptId,
                 $authorization->reasonCode,
+                availableAt: $authorization->retryAt,
             );
         }
 
         try {
+            if ($beforeProviderIo !== null && !$beforeProviderIo()) {
+                $released = $this->admission->releaseUndispatched(
+                    $intent->attemptId,
+                    'work_claim_fenced_before_provider_io',
+                    $authorization->dispatchToken,
+                );
+
+                return new QuotaDispatchOutcome(
+                    $released ? QuotaDispatchDisposition::BLOCKED : QuotaDispatchDisposition::UNCERTAIN,
+                    $intent->attemptId,
+                    $released
+                        ? 'WORK_CLAIM_FENCED_BEFORE_PROVIDER_IO'
+                        : 'WORK_CLAIM_FENCE_AND_QUOTA_RELEASE_UNCERTAIN',
+                );
+            }
             $response = $operation();
             $metadata = $response->metadata;
             $reconciled = $this->admission->reconcile(

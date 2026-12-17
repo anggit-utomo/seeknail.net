@@ -20,6 +20,7 @@ final readonly class CandleIngestionResult
      *     reason_codes: list<string>,
      *     affected_scope?: array<string, string>
      * }> $observations
+     * @param list<array{session_date: string, instrument_id: string, series_id: string}> $corrections
      */
     public function __construct(
         public IngestionDisposition $disposition,
@@ -37,6 +38,7 @@ final readonly class CandleIngestionResult
         public array $observations,
         public ?string $lastValidSessionDate = null,
         public array $freshnessLimitations = [],
+        public array $corrections = [],
     ) {
     }
 }

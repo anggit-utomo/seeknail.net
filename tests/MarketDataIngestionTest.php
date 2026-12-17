@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 use App\InstrumentRegistry\Persistence\InstrumentMappingRepository;
 use App\MarketData\Ingestion\CandleIngestionService;
+use App\MarketData\Ingestion\DurableIngestionState;
 use App\MarketData\Ingestion\FreshnessOutcome;
 use App\MarketData\Ingestion\IngestionDisposition;
 use App\MarketData\Ingestion\ReadinessOutcome;
+use App\MarketData\Ingestion\SyntheticFixtureCorrectionHoldReleaseAuthorizer;
 use App\MarketData\Ingestion\ScopeCompleteness;
 use App\MarketData\Ingestion\SyntheticCandleEvidence;
 use App\MarketData\Quality\QualityOutcome;
@@ -24,6 +26,25 @@ use App\ProviderGateway\QuotaManagement\QuotaControlledProvider;
 use App\ProviderGateway\QuotaManagement\QuotaDispatchDisposition;
 use App\ProviderGateway\Transport\MockTransport;
 use App\ProviderGateway\Transport\TransportResponse;
+use App\Operations\BackgroundJobs\BackgroundJobsPolicy;
+use App\Operations\BackgroundJobs\RegisteredSyntheticIngestionWorkCatalog;
+use App\Operations\BackgroundJobs\SyntheticCandleIngestionWorkHandler;
+use App\Operations\BackgroundJobs\SyntheticIngestionWorkDefinition;
+use App\Operations\BackgroundJobs\WorkIntentConsumer;
+use App\Operations\BackgroundJobs\WorkIntentConsumerInterface;
+use App\Operations\BackgroundJobs\WorkIntentRequest;
+use App\Operations\BackgroundJobs\WorkIntentService;
+use App\Operations\BackgroundJobs\OutboxRelay;
+use App\Operations\BackgroundJobs\SyntheticScheduleTargetProviderInterface;
+use App\Operations\BackgroundJobs\WorkIntentJob;
+use Marko\Core\Command\CommandRunner;
+use Marko\Core\Command\Input;
+use Marko\Core\Command\Output;
+use Marko\Queue\QueueConfig;
+use Marko\Queue\QueueInterface;
+use Marko\Queue\WorkerInterface;
+use Marko\Queue\WorkerOptions;
+use Marko\Testing\Fake\FakeClock;
 use Marko\Testing\Database\RefreshDatabase;
 use Marko\Testing\Database\TestDatabase;
 use Marko\Testing\TestCase as MarkoTestCase;
@@ -291,6 +312,564 @@ it('integrates quota-controlled synthetic provider dispatch with candle ingestio
         ->and((int) $accounting['consumed'])->toBe(4)
         ->and((int) $accounting['potential'])->toBe(0)
         ->and($transport->requests())->toHaveCount(1);
+});
+
+it('runs enabled synthetic scheduled work through the native scheduler, relay and worker with ack recovery', function (): void {
+    if (getenv('M026_NATIVE_RUNTIME') !== '1') {
+        $this->markTestSkipped('Run in a dedicated disposable database with M026_NATIVE_RUNTIME=1.');
+    }
+
+    $now = new DateTimeImmutable('2037-03-22T12:00:00Z');
+    $clock = new FrozenQuotaClock($now);
+    $quota = new QuotaAdmissionService(
+        $this->database->connection(),
+        $this->database->transaction(),
+        $clock,
+    );
+    $quota->configure(new QuotaConfiguration(
+        'a1000000-0000-4000-8000-000000000099',
+        'SYNTHETIC_FIXTURE',
+        'synthetic-work-handler-account',
+        'a2000000-0000-4000-8000-000000000099',
+        'synthetic-work-handler-v1',
+        $now,
+        'known',
+        50,
+        50,
+        0,
+        'known',
+        200,
+        200,
+        0,
+        new DateTimeImmutable('2037-03-01T00:00:00Z'),
+        new DateTimeImmutable('2037-04-01T00:00:00Z'),
+        'known',
+        30,
+        60,
+        'sliding',
+        ['candles' => 2],
+    ));
+    $body = '{"candles":[' . implode(',', array_map(
+        static fn (int $index): string => sprintf(
+            '{"time":%d,"open":10.00000000000000000001,"high":12.00000000000000000002,"low":9.00000000000000000001,"close":11.00000000000000000001,"volume":0}',
+            1000 + $index,
+        ),
+        range(1, 21),
+    )) . '],"meta":{"requested":21,"returned":21}}';
+    $definition = new SyntheticIngestionWorkDefinition(
+        accountId: 'a1000000-0000-4000-8000-000000000099',
+        providerSymbol: 'IDX:TEST01',
+        count: 21,
+        providerResponse: new TransportResponse(
+            200,
+            ['X-Quota-Remaining' => '48', 'X-Quota-Period-Remaining' => '198'],
+            $body,
+        ),
+        evidence: evidenceFor($this->dates),
+        runId: 'synthetic-work-handler-run',
+        actorRef: 'synthetic-work-handler-test',
+        policyVersion: 'synthetic-work-handler-v1',
+    );
+    $work = new WorkIntentService(
+        $this->database->connection(),
+        $this->database->transaction(),
+        new BackgroundJobsPolicy(
+            enabled: true,
+            schedulerTickSeconds: 60,
+            workerProcesses: 1,
+            maximumProviderConcurrency: 1,
+            bootstrapCohortSize: 10,
+            claimLeaseSeconds: 60,
+            leaseRenewalSeconds: 15,
+            reconciliationTickSeconds: 60,
+            outboxBatchSize: 20,
+            scheduleCatchUpBatchSize: 20,
+            providerMaximumAttempts: 3,
+            providerInitialRetryDelaySeconds: 5,
+            providerRetryMultiplier: 2,
+            providerMaximumRetryDelaySeconds: 60,
+            providerTimeoutSeconds: 15,
+            logicalDeadlineSeconds: 300,
+        ),
+    );
+    $container = $this->database->application()->container;
+    $policy = new BackgroundJobsPolicy(
+        enabled: true,
+        schedulerTickSeconds: 60,
+        workerProcesses: 1,
+        maximumProviderConcurrency: 1,
+        bootstrapCohortSize: 10,
+        claimLeaseSeconds: 60,
+        leaseRenewalSeconds: 15,
+        reconciliationTickSeconds: 60,
+        outboxBatchSize: 20,
+        scheduleCatchUpBatchSize: 20,
+        providerMaximumAttempts: 3,
+        providerInitialRetryDelaySeconds: 5,
+        providerRetryMultiplier: 2,
+        providerMaximumRetryDelaySeconds: 60,
+        providerTimeoutSeconds: 15,
+        logicalDeadlineSeconds: 300,
+    );
+    $container->instance(BackgroundJobsPolicy::class, $policy);
+    $container->instance(\Psr\Clock\ClockInterface::class, new FakeClock($now));
+    $container->instance(
+        SyntheticScheduleTargetProviderInterface::class,
+        new class implements SyntheticScheduleTargetProviderInterface {
+            public function targets(): array
+            {
+                return [[
+                    'target_key' => 'IDX:TEST01',
+                    'job_type' => SyntheticCandleIngestionWorkHandler::JOB_TYPE,
+                    'generation' => 1,
+                ]];
+            }
+        },
+    );
+    $handler = new SyntheticCandleIngestionWorkHandler(
+        $work,
+        $quota,
+        $container->get(CandleIngestionService::class),
+        new DurableIngestionState($this->connection, $this->database->transaction()),
+        new RegisteredSyntheticIngestionWorkCatalog(['IDX:TEST01' => $definition]),
+        new FakeClock($now),
+        $this->database->transaction(),
+    );
+    $consumerBinding = $container->get(WorkIntentConsumerInterface::class);
+    $consumer = new WorkIntentConsumer(
+        $this->connection,
+        $work,
+        $handler,
+        new FakeClock($now),
+        $policy,
+        $container->get(QueueConfig::class),
+    );
+    $container->instance(WorkIntentConsumerInterface::class, $consumer);
+
+    $outputStream = fopen('php://temp', 'w+');
+    try {
+        expect($container->get(CommandRunner::class)->run(
+            'schedule:run',
+            new Input(['marko', 'schedule:run']),
+            new Output($outputStream),
+        ))->toBe(0);
+    } finally {
+        fclose($outputStream);
+    }
+    $record = $this->connection->query(
+        'SELECT work_id FROM work_intents WHERE job_type = ? AND target_id = ? ORDER BY created_at DESC LIMIT 1',
+        [SyntheticCandleIngestionWorkHandler::JOB_TYPE, 'IDX:TEST01'],
+    )[0];
+    $queue = $container->get(QueueInterface::class);
+    $worker = $container->get(WorkerInterface::class);
+    $runtimeQueue = 'm026-native-' . bin2hex(random_bytes(6));
+    $this->database->transaction()->commit();
+    $transportJob = $this->connection->query(
+        'SELECT transport_job_id FROM outbox_records WHERE work_id = ? ORDER BY delivery_number DESC LIMIT 1',
+        [$record['work_id']],
+    )[0]['transport_job_id'];
+    $this->connection->execute('UPDATE jobs SET queue = ? WHERE id = ?', [$runtimeQueue, $transportJob]);
+    expect($this->connection->query(
+        'SELECT id FROM jobs WHERE id = ?',
+        [$transportJob],
+    ))->toHaveCount(1);
+    $this->connection->execute('DELETE FROM jobs WHERE id = ?', [$transportJob]);
+    $relay = $container->get(OutboxRelay::class);
+    expect($relay->recreateMissingTransportRows())->toBe(1)
+        ->and($relay->relayDue())->toBe(1)
+        ->and($queue->size('default'))->toBeGreaterThanOrEqual(1);
+    $recreatedTransportJob = $this->connection->query(
+        'SELECT transport_job_id FROM outbox_records WHERE work_id = ? ORDER BY delivery_number DESC LIMIT 1',
+        [$record['work_id']],
+    )[0]['transport_job_id'];
+    $this->connection->execute('UPDATE jobs SET queue = ? WHERE id = ?', [$runtimeQueue, $recreatedTransportJob]);
+    expect($queue->size($runtimeQueue))->toBe(1);
+    $this->connection->execute(<<<'SQL'
+CREATE FUNCTION reject_native_job_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'synthetic queue acknowledgment fault';
+END;
+$$
+SQL);
+    $this->connection->execute(<<<'SQL'
+CREATE TRIGGER reject_native_job_ack_trigger
+BEFORE DELETE ON jobs
+FOR EACH ROW EXECUTE FUNCTION reject_native_job_ack()
+SQL);
+    expect(fn () => $worker->work(
+        queues: [$runtimeQueue],
+        once: true,
+        sleep: 0,
+        options: new WorkerOptions(timeout: 45, maxJobs: 1),
+    ))->toThrow(Throwable::class);
+    expect($this->connection->query(
+        'SELECT id FROM jobs WHERE id = ?',
+        [$recreatedTransportJob],
+    ))->toHaveCount(1);
+    $this->connection->execute('DROP TRIGGER reject_native_job_ack_trigger ON jobs');
+    $this->connection->execute('DROP FUNCTION reject_native_job_ack()');
+    $this->connection->execute(
+        "UPDATE jobs SET reserved_at = CURRENT_TIMESTAMP - INTERVAL '120 seconds' WHERE id = ?",
+        [$recreatedTransportJob],
+    );
+    $worker->work(
+        queues: [$runtimeQueue],
+        once: true,
+        sleep: 0,
+        options: new WorkerOptions(timeout: 45, maxJobs: 1),
+    );
+    $container->instance(WorkIntentConsumerInterface::class, $consumerBinding);
+    $queue->push(new WorkIntentJob($record['work_id'], 1), $runtimeQueue);
+    $worker->work(
+        queues: [$runtimeQueue],
+        once: true,
+        sleep: 0,
+        options: new WorkerOptions(timeout: 45, maxJobs: 1),
+    );
+    $workState = $this->connection->query(
+        'SELECT state, outcome_code FROM work_intents WHERE work_id = ?',
+        [$record['work_id']],
+    )[0];
+    $attempt = $this->connection->query(
+        'SELECT attempt_id, state, quota_attempt_id FROM work_attempts WHERE work_id = ?',
+        [$record['work_id']],
+    )[0];
+
+    expect($workState['state'])->toBe('completed')
+        ->and($workState['outcome_code'])->toBe('INGESTION_ACCEPTED')
+        ->and($attempt['state'])->toBe('settled')
+        ->and($attempt['quota_attempt_id'])->toBe($attempt['attempt_id'])
+        ->and($this->connection->query(
+            'SELECT high_water_session FROM ingestion_checkpoints WHERE checkpoint_key = ?',
+            ['synthetic:IDX:TEST01:D'],
+        )[0]['high_water_session'])->toBe($this->dates[20])
+        ->and((int) $this->connection->query('SELECT count(*) AS count FROM candle_heads')[0]['count'])->toBe(21)
+        ->and((int) $this->connection->query(
+            "SELECT count(*) AS count FROM ingestion_gaps WHERE checkpoint_key = ? AND state = 'resolved'",
+            ['synthetic:IDX:TEST01:D'],
+        )[0]['count'])->toBe(21)
+        ->and($this->connection->query(
+            'SELECT state FROM quota_attempts WHERE attempt_id = ?',
+            [$attempt['quota_attempt_id']],
+        )[0]['state'])->toBe('confirmed');
+    expect($queue->size($runtimeQueue))->toBe(0)
+        ->and((int) $this->connection->query(
+            'SELECT count(*) AS count FROM work_attempts WHERE work_id = ?',
+            [$record['work_id']],
+        )[0]['count'])->toBe(1);
+});
+
+it('rolls back canonical corrections when their durable correction handoff cannot commit', function (): void {
+    $now = new DateTimeImmutable('2037-03-22T12:00:00Z');
+    $this->database->application()->container
+        ->get(CandleIngestionService::class)
+        ->ingest(syntheticResponse(21), evidenceFor($this->dates));
+    $headsBefore = $this->connection->query(
+        'SELECT candle_id, revision_id, generation FROM candle_heads ORDER BY candle_id',
+    );
+    $this->connection->execute(<<<'SQL'
+CREATE FUNCTION reject_correction_handoff() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'synthetic correction-handoff commit fault';
+END;
+$$
+SQL);
+    $this->connection->execute(<<<'SQL'
+CREATE TRIGGER reject_correction_handoff_trigger
+BEFORE INSERT ON ingestion_correction_handoffs
+FOR EACH ROW EXECUTE FUNCTION reject_correction_handoff()
+SQL);
+
+    $quota = new QuotaAdmissionService(
+        $this->connection,
+        $this->database->transaction(),
+        new FrozenQuotaClock($now),
+    );
+    $quota->configure(new QuotaConfiguration(
+        'a1000000-0000-4000-8000-000000000099',
+        'SYNTHETIC_FIXTURE',
+        'synthetic-atomic-handoff-account',
+        'a2000000-0000-4000-8000-000000000099',
+        'synthetic-atomic-handoff-v1',
+        $now,
+        'known',
+        50,
+        50,
+        0,
+        'known',
+        200,
+        200,
+        0,
+        new DateTimeImmutable('2037-03-01T00:00:00Z'),
+        new DateTimeImmutable('2037-04-01T00:00:00Z'),
+        'known',
+        30,
+        60,
+        'sliding',
+        ['candles' => 2],
+    ));
+    $correctedBody = '{"candles":[' . implode(',', array_map(
+        static fn (int $index): string => sprintf(
+            '{"time":%d,"open":10.00000000000000000001,"high":12.00000000000000000002,"low":9.00000000000000000001,"close":11.00000000000000000002,"volume":0}',
+            1000 + $index,
+        ),
+        range(1, 21),
+    )) . '],"meta":{"requested":21,"returned":21}}';
+    $definition = new SyntheticIngestionWorkDefinition(
+        accountId: 'a1000000-0000-4000-8000-000000000099',
+        providerSymbol: 'IDX:TEST01',
+        count: 21,
+        providerResponse: new TransportResponse(
+            200,
+            ['X-Quota-Remaining' => '48', 'X-Quota-Period-Remaining' => '198'],
+            $correctedBody,
+        ),
+        evidence: evidenceFor($this->dates, ['allowSyntheticRevision' => true]),
+        runId: 'synthetic-atomic-handoff-run',
+        actorRef: 'synthetic-atomic-handoff-test',
+        policyVersion: 'synthetic-atomic-handoff-v1',
+    );
+    $work = new WorkIntentService(
+        $this->connection,
+        $this->database->transaction(),
+        BackgroundJobsPolicy::developmentDefaults(),
+    );
+    $record = $work->enqueue(new WorkIntentRequest(
+        logicalKey: 'synthetic:atomic-correction:' . bin2hex(random_bytes(8)),
+        jobType: SyntheticCandleIngestionWorkHandler::JOB_TYPE,
+        targetId: 'IDX:TEST01',
+        generation: 1,
+        schemaVersion: 1,
+        availableAt: $now,
+        deadlineAt: $now->modify('+300 seconds'),
+    ));
+    $container = $this->database->application()->container;
+    $handler = new SyntheticCandleIngestionWorkHandler(
+        $work,
+        $quota,
+        $container->get(CandleIngestionService::class),
+        new DurableIngestionState($this->connection, $this->database->transaction()),
+        new RegisteredSyntheticIngestionWorkCatalog(['IDX:TEST01' => $definition]),
+        new FakeClock($now),
+        $this->database->transaction(),
+    );
+
+    $consumer = new WorkIntentConsumer(
+        $this->connection,
+        $work,
+        $handler,
+        new FakeClock($now),
+        BackgroundJobsPolicy::developmentDefaults(),
+        $container->get(QueueConfig::class),
+    );
+    $consumer->consume($record->workId, 1);
+    $consumer->consume($record->workId, 1);
+
+    expect($this->connection->query(
+        'SELECT candle_id, revision_id, generation FROM candle_heads ORDER BY candle_id',
+    ))->toBe($headsBefore)
+        ->and((int) $this->connection->query(
+            'SELECT count(*) AS count FROM ingestion_correction_handoffs',
+        )[0]['count'])->toBe(0)
+        ->and($this->connection->query(
+            'SELECT state FROM work_intents WHERE work_id = ?',
+            [$record->workId],
+        )[0]['state'])->toBe('reconcile')
+        ->and($this->connection->query(
+            'SELECT state FROM work_attempts WHERE work_id = ?',
+            [$record->workId],
+        )[0]['state'])->toBe('dispatched')
+        ->and((int) $this->connection->query(
+            'SELECT count(*) AS count FROM work_attempts WHERE work_id = ?',
+            [$record->workId],
+        )[0]['count'])->toBe(1);
+});
+
+it('defers a synthetic 429 until Retry-After and re-admits a new durable provider attempt', function (): void {
+    $now = new DateTimeImmutable('2037-03-22T12:00:00Z');
+    $applicationClock = new FakeClock($now);
+    $quotaClock = new FrozenQuotaClock($now);
+    $quota = new QuotaAdmissionService(
+        $this->database->connection(),
+        $this->database->transaction(),
+        $quotaClock,
+    );
+    $quota->configure(new QuotaConfiguration(
+        'a1000000-0000-4000-8000-000000000099',
+        'SYNTHETIC_FIXTURE',
+        'synthetic-retry-account',
+        'a2000000-0000-4000-8000-000000000098',
+        'synthetic-retry-v1',
+        $now,
+        'known',
+        50,
+        50,
+        0,
+        'known',
+        200,
+        200,
+        0,
+        new DateTimeImmutable('2037-03-01T00:00:00Z'),
+        new DateTimeImmutable('2037-04-01T00:00:00Z'),
+        'known',
+        30,
+        60,
+        'sliding',
+        ['candles' => 2],
+    ));
+    $successBody = '{"candles":[' . implode(',', array_map(
+        static fn (int $index): string => sprintf(
+            '{"time":%d,"open":10.00000000000000000001,"high":12.00000000000000000002,"low":9.00000000000000000001,"close":11.00000000000000000001,"volume":0}',
+            1000 + $index,
+        ),
+        range(1, 21),
+    )) . '],"meta":{"requested":21,"returned":21}}';
+    $definition = fn (TransportResponse $response): SyntheticIngestionWorkDefinition =>
+        new SyntheticIngestionWorkDefinition(
+            accountId: 'a1000000-0000-4000-8000-000000000099',
+            providerSymbol: 'IDX:TEST01',
+            count: 21,
+            providerResponse: $response,
+            evidence: evidenceFor($this->dates),
+            runId: 'synthetic-retry-run',
+            actorRef: 'synthetic-retry-test',
+            policyVersion: 'synthetic-retry-v1',
+        );
+    $catalog = new class ([
+        $definition(new TransportResponse(429, ['Retry-After' => '17'], '{"error":"rate limited"}')),
+        $definition(new TransportResponse(
+            200,
+            ['X-Quota-Remaining' => '48', 'X-Quota-Period-Remaining' => '198'],
+            $successBody,
+        )),
+    ]) implements \App\Operations\BackgroundJobs\SyntheticIngestionWorkCatalogInterface {
+        /** @param list<SyntheticIngestionWorkDefinition> $definitions */
+        public function __construct(private array $definitions)
+        {
+        }
+
+        public function resolve(string $targetId, int $schemaVersion): ?SyntheticIngestionWorkDefinition
+        {
+            if ($targetId !== 'IDX:TEST01' || $schemaVersion !== 1) {
+                return null;
+            }
+
+            return array_shift($this->definitions);
+        }
+    };
+    $work = new WorkIntentService(
+        $this->database->connection(),
+        $this->database->transaction(),
+        BackgroundJobsPolicy::developmentDefaults(),
+    );
+    $record = $work->enqueue(new WorkIntentRequest(
+        logicalKey: 'synthetic:retry-ingestion:' . bin2hex(random_bytes(8)),
+        jobType: SyntheticCandleIngestionWorkHandler::JOB_TYPE,
+        targetId: 'IDX:TEST01',
+        generation: 1,
+        schemaVersion: 1,
+        availableAt: $now,
+        deadlineAt: $now->modify('+300 seconds'),
+    ));
+    $container = $this->database->application()->container;
+    $newHandler = fn (): SyntheticCandleIngestionWorkHandler => new SyntheticCandleIngestionWorkHandler(
+        $work,
+        $quota,
+        $container->get(CandleIngestionService::class),
+        new DurableIngestionState($this->connection, $this->database->transaction()),
+        $catalog,
+        $applicationClock,
+        $this->database->transaction(),
+    );
+    $consumer = fn (): WorkIntentConsumer => new WorkIntentConsumer(
+        $this->connection,
+        $work,
+        $newHandler(),
+        $applicationClock,
+        BackgroundJobsPolicy::developmentDefaults(),
+        $container->get(QueueConfig::class),
+    );
+
+    $consumer()->consume($record->workId, 1);
+    $retryState = $this->connection->query(
+        'SELECT state, available_at FROM work_intents WHERE work_id = ?',
+        [$record->workId],
+    )[0];
+    expect($retryState['state'])->toBe('retry_wait')
+        ->and((new DateTimeImmutable($retryState['available_at']))->getTimestamp())
+        ->toBe($now->getTimestamp() + 17);
+
+    $applicationClock->travel('+17 seconds');
+    $quotaClock->advanceSeconds(17);
+    $consumer()->consume($record->workId, 1);
+    $states = $this->connection->query(
+        'SELECT attempt_number, state FROM work_attempts WHERE work_id = ? ORDER BY attempt_number',
+        [$record->workId],
+    );
+
+    $completed = $this->connection->query(
+        'SELECT state, outcome_code FROM work_intents WHERE work_id = ?',
+        [$record->workId],
+    )[0];
+    expect($completed['state'])->toBe('completed')
+        ->and($completed['outcome_code'])->toBe('INGESTION_ACCEPTED')
+        ->and($states)->toHaveCount(2)
+        ->and($states[0]['state'])->toBe('failed')
+        ->and($states[1]['state'])->toBe('settled')
+        ->and($this->connection->query(
+            "SELECT count(*) AS count FROM quota_attempts WHERE account_id = ? AND state = 'confirmed'",
+            ['a1000000-0000-4000-8000-000000000099'],
+        )[0]['count'])->toBe(1);
+
+    $ambiguous = $work->enqueue(new WorkIntentRequest(
+        logicalKey: 'synthetic:ambiguous-ingestion:' . bin2hex(random_bytes(8)),
+        jobType: SyntheticCandleIngestionWorkHandler::JOB_TYPE,
+        targetId: 'IDX:TEST01',
+        generation: 1,
+        schemaVersion: 1,
+        availableAt: $applicationClock->now(),
+        deadlineAt: $applicationClock->now()->modify('+300 seconds'),
+    ));
+    $ambiguousDefinition = new SyntheticIngestionWorkDefinition(
+        accountId: 'a1000000-0000-4000-8000-000000000099',
+        providerSymbol: 'IDX:TEST01',
+        count: 21,
+        providerResponse: TransportResponse::timeout(),
+        evidence: evidenceFor($this->dates),
+        runId: 'synthetic-ambiguous-run',
+        actorRef: 'synthetic-ambiguous-test',
+        policyVersion: 'synthetic-retry-v1',
+    );
+    $ambiguousHandler = new SyntheticCandleIngestionWorkHandler(
+        $work,
+        $quota,
+        $container->get(CandleIngestionService::class),
+        new DurableIngestionState($this->connection, $this->database->transaction()),
+        new RegisteredSyntheticIngestionWorkCatalog(['IDX:TEST01' => $ambiguousDefinition]),
+        $applicationClock,
+        $this->database->transaction(),
+    );
+    (new WorkIntentConsumer(
+        $this->connection,
+        $work,
+        $ambiguousHandler,
+        $applicationClock,
+        BackgroundJobsPolicy::developmentDefaults(),
+        $container->get(QueueConfig::class),
+    ))->consume($ambiguous->workId, 1);
+    $ambiguousState = $this->connection->query(
+        'SELECT state, outcome_code FROM work_intents WHERE work_id = ?',
+        [$ambiguous->workId],
+    )[0];
+    $ambiguousAttempt = $this->connection->query(
+        'SELECT state FROM work_attempts WHERE work_id = ?',
+        [$ambiguous->workId],
+    );
+
+    expect($ambiguousState['state'])->toBe('reconcile')
+        ->and($ambiguousState['outcome_code'])->toBe('RECONCILIATION_REQUIRED_PROVIDER_OUTCOME_AMBIGUOUS')
+        ->and($ambiguousAttempt)->toHaveCount(1)
+        ->and($ambiguousAttempt[0]['state'])->toBe('ambiguous');
 });
 
 it('keeps missing expected sessions in the denominator and blocks readiness', function (): void {
@@ -738,6 +1317,100 @@ it('requires explicit authorization before a conflicting synthetic revision can 
     foreach ($heads as $head) {
         expect((int) $head['generation'])->toBe(2);
     }
+
+    $work = new WorkIntentService(
+        $this->database->connection(),
+        $this->database->transaction(),
+        BackgroundJobsPolicy::developmentDefaults(),
+    );
+    $source = $work->enqueue(new WorkIntentRequest(
+        logicalKey: 'synthetic:correction-handoff:' . bin2hex(random_bytes(8)),
+        jobType: SyntheticCandleIngestionWorkHandler::JOB_TYPE,
+        targetId: 'IDX:TEST01',
+        generation: 1,
+        schemaVersion: 1,
+        availableAt: new DateTimeImmutable('2037-03-22T12:00:00Z'),
+        deadlineAt: new DateTimeImmutable('2037-03-22T12:05:00Z'),
+    ));
+    $state = new DurableIngestionState(
+        $this->connection,
+        $this->database->transaction(),
+        new SyntheticFixtureCorrectionHoldReleaseAuthorizer(),
+    );
+    $state->record(
+        checkpointKey: 'synthetic:IDX:TEST01:D',
+        workId: $source->workId,
+        observations: $authorized->observations,
+        providerCode: 'SYNTHETIC_FIXTURE',
+        endpoint: 'candles',
+        runId: 'synthetic-correction-run',
+        mappingVersion: 'synthetic-map-v1',
+        policyVersion: 'synthetic-policy-v1',
+        actorRef: 'synthetic-correction-test',
+        discoveredAt: new DateTimeImmutable('2037-03-22T12:00:00Z'),
+        corrections: $authorized->corrections,
+    );
+    $handoffs = $state->pendingCorrectionHandoffs();
+    $nextHandoffs = $state->pendingCorrectionHandoffs(
+        afterCorrectionId: $handoffs[array_key_last($handoffs)]['correction_id'],
+    );
+    expect(count($handoffs) + count($nextHandoffs))->toBe(count($authorized->corrections))
+        ->and($handoffs[0]['state'])->toBe('pending')
+        ->and($handoffs[0]['reason_code'])->toBe('CORRECTION_IMPACT_REQUIRES_RECONCILIATION')
+        ->and((int) $this->connection->query(
+            'SELECT generation FROM ingestion_scope_authority WHERE instrument_id = ? AND series_id = ?',
+            [INGESTION_IDS['instrument'], INGESTION_IDS['series']],
+        )[0]['generation'])->toBe(2)
+        ->and($this->connection->query(
+            'SELECT held FROM ingestion_scope_authority WHERE instrument_id = ? AND series_id = ?',
+            [INGESTION_IDS['instrument'], INGESTION_IDS['series']],
+        )[0]['held'])->toBeTrue()
+        ->and((int) $handoffs[0]['target_generation'])->toBe(2)
+        ->and($state->resolveCorrectionHandoff(
+            $handoffs[0]['correction_id'],
+            'unauthorized',
+            'stale-evidence',
+            'fixture:independent-reviewer',
+            new DateTimeImmutable('2037-03-22T12:01:00Z'),
+        ))->toBeFalse();
+
+    expect(fn () => $this->database->application()->container
+        ->get(CandleIngestionService::class)
+        ->ingest(syntheticResponse(21, ['close' => '11.00000000000000000002']), evidenceFor($this->dates), 1))
+        ->toThrow(RuntimeException::class);
+
+    $releaseEvidence = [
+        'authorityRef' => 'fixture:independent-correction-review',
+        'evidenceRef' => 'fixture:correction-reconciled',
+        'actorRef' => 'fixture:independent-reviewer',
+    ];
+    foreach ([...$handoffs, ...$nextHandoffs] as $handoff) {
+        expect($state->resolveCorrectionHandoff(
+            $handoff['correction_id'],
+            $releaseEvidence['authorityRef'],
+            $releaseEvidence['evidenceRef'],
+            $releaseEvidence['actorRef'],
+            new DateTimeImmutable('2037-03-22T12:02:00Z'),
+        ))->toBeTrue();
+    }
+    expect($state->resolveCorrectionHandoff(
+            $handoffs[0]['correction_id'],
+            $releaseEvidence['authorityRef'],
+            $releaseEvidence['evidenceRef'],
+            $releaseEvidence['actorRef'],
+            new DateTimeImmutable('2037-03-22T12:02:00Z'),
+        ))->toBeTrue()
+        ->and($this->connection->query(
+            'SELECT held FROM ingestion_scope_authority WHERE instrument_id = ? AND series_id = ?',
+            [INGESTION_IDS['instrument'], INGESTION_IDS['series']],
+        )[0]['held'])->toBeFalse()
+        ->and($this->database->application()->container
+            ->get(CandleIngestionService::class)
+            ->ingest(
+                syntheticResponse(21, ['close' => '11.00000000000000000002']),
+                evidenceFor($this->dates),
+                2,
+            )->disposition)->toBe(IngestionDisposition::ACCEPT);
 });
 
 function syntheticResponse(int $count, array $overrides = []): \App\ProviderGateway\Response\CandlesResponse

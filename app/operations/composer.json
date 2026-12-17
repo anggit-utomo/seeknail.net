@@ -1,0 +1,14 @@
+{
+    "name": "seeknail/operations",
+    "type": "marko-module",
+    "autoload": {
+        "psr-4": {
+            "App\\Operations\\": "src/"
+        }
+    },
+    "extra": {
+        "marko": {
+            "module": true
+        }
+    }
+}

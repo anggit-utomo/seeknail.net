@@ -1024,6 +1024,46 @@ it('does not dispatch when the authorization commit succeeds but its acknowledgm
         ->and($potential)->toBe(4);
 });
 
+it('releases quota authorization when a work-claim fence rejects before provider I/O', function (): void {
+    $transport = new MockTransport([
+        new TransportResponse(200, [], '{"candles":[],"meta":{"requested":1,"returned":0}}'),
+    ]);
+    $provider = new QuotaControlledProvider(
+        $this->quota,
+        new EquticksAdapter($transport, new LosslessJsonCodec()),
+    );
+    $intent = quotaIntent('b3000000-0000-4000-8000-000000000056');
+    $guardCalled = false;
+
+    $outcome = $provider->candles(
+        $intent,
+        'IDX:TEST01',
+        'D',
+        1,
+        beforeProviderIo: function () use (&$guardCalled): bool {
+            $guardCalled = true;
+
+            return false;
+        },
+    );
+    $attempt = $this->connection->query(
+        'SELECT state, resolution_evidence_ref FROM quota_attempts WHERE attempt_id = ?',
+        [$intent->attemptId],
+    )[0];
+    $potential = (int) $this->connection->query(
+        'SELECT COALESCE(sum(potential_units), 0) AS total FROM quota_windows WHERE account_id = ?',
+        [QUOTA_TEST_ACCOUNT],
+    )[0]['total'];
+
+    expect($guardCalled)->toBeTrue()
+        ->and($outcome->disposition)->toBe(QuotaDispatchDisposition::BLOCKED)
+        ->and($outcome->reasonCode)->toBe('WORK_CLAIM_FENCED_BEFORE_PROVIDER_IO')
+        ->and($transport->requests())->toBe([])
+        ->and($attempt['state'])->toBe('released')
+        ->and($attempt['resolution_evidence_ref'])->toBe('work_claim_fenced_before_provider_io')
+        ->and($potential)->toBe(0);
+});
+
 it('fails closed when accounting storage is unavailable before quota admission', function (): void {
     $unavailable = new QuotaFaultingConnection($this->connection);
     $quota = new QuotaAdmissionService($unavailable, $this->database->transaction(), $this->clock);

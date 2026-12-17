@@ -1,0 +1,18 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\MarketData\Ingestion;
+
+interface QuarantineResolutionAuthorizerInterface
+{
+    public function authorizes(
+        string $quarantineId,
+        string $authorityRef,
+        string $evidenceRef,
+        string $actorRef,
+        string $resolutionRef,
+        string $evidenceDisposition,
+        string $policyVersion,
+    ): bool;
+}
