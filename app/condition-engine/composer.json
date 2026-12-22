@@ -1,0 +1,14 @@
+{
+    "name": "seeknail/condition-engine",
+    "type": "marko-module",
+    "autoload": {
+        "psr-4": {
+            "App\\ConditionEngine\\": "src/"
+        }
+    },
+    "extra": {
+        "marko": {
+            "module": true
+        }
+    }
+}
